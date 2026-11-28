@@ -12,7 +12,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import hashlib
 import logging
+import math
 import secrets
 import shutil
 import time
@@ -56,6 +58,8 @@ from core.media_probe import (
     probe_media,
 )
 from core.media_tools import (
+    RAW_STREAM_PART_BYTES,
+    copy_file_slice,
     extract_audio,
     generate_hd_screenshots,
     generate_screenshot_grid,
@@ -100,6 +104,8 @@ ActionKind = Literal[
     "extract_opus",
     "extract_mp3",
     "split_parts",
+    "split_raw_stream",
+    "split_raw_stream_gofile",
     "deliver_split",
     "deliver_link",
     "save_to_workspace",
@@ -209,6 +215,8 @@ class CompressionJob:
             "extract_opus": "Audio Opus",
             "extract_mp3": "Audio MP3",
             "split_parts": "Dividir Partes",
+            "split_raw_stream": "Partes .001 (Telegram)",
+            "split_raw_stream_gofile": "Partes .001 (GoFile)",
             "deliver_split": "Partes Telegram",
             "deliver_link": "Enlace >2 GB",
             "save_to_workspace": "Guardar en /ls",
@@ -449,14 +457,21 @@ class QueueManager:
         already_cached: bool = False,
         light_tool: bool = False,
         needs_merge: bool = False,
+        single_part_stream: bool = False,
     ) -> tuple[bool, str]:
         """Verifica espacio libre real del sistema y presupuesto de disco del contenedor."""
-        if light_tool:
-            factor = 0.2 if already_cached else (2.05 if needs_merge else 1.15)
+        if single_part_stream:
+            part_margin = min(
+                max(incoming_bytes, 150 * 1024 * 1024), RAW_STREAM_PART_BYTES
+            ) + (256 * 1024 * 1024)
+            estimated_need = part_margin if already_cached else (incoming_bytes + part_margin)
         else:
-            factor = 1.15 if already_cached else 2.2
+            if light_tool:
+                factor = 0.2 if already_cached else (2.05 if needs_merge else 1.15)
+            else:
+                factor = 1.15 if already_cached else 2.2
+            estimated_need = max(int(incoming_bytes * factor), 150 * 1024 * 1024)
 
-        estimated_need = max(int(incoming_bytes * factor), 150 * 1024 * 1024)
         effective_free = self._effective_free_bytes()
 
         if effective_free < estimated_need:
@@ -719,6 +734,7 @@ class QueueManager:
                 already_cached,
                 light_tool,
                 needs_merge,
+                job.action_kind in {"split_raw_stream", "split_raw_stream_gofile"},
             )
             if not ok_disk:
                 outcome = "Sin espacio"
@@ -782,7 +798,7 @@ class QueueManager:
                     f"📦 **Descomprimiendo Archivo**\n"
                     f"`{DIVIDER}`\n"
                     f"├ **Archivo:** `{input_path.name[:56]}`\n"
-                    f"└ **Peso:** `{human_bytes(input_size)}` · Extrayendo en `/ls`...",
+                    f"└ **Peso:** `{human_bytes(input_size)}` · Analizando estructura...",
                     reply_markup=cancel_kb,
                     force=True,
                 )
@@ -791,6 +807,34 @@ class QueueManager:
                     self.config.workspace_dir.resolve(),
                     strip_archive_suffix(input_path.name),
                 )
+                ext_t0 = time.monotonic()
+
+                async def _ext_progress(done_b: int, total_b: int) -> None:
+                    elapsed_ext = max(0.2, time.monotonic() - ext_t0)
+                    speed_bps = done_b / elapsed_ext
+                    if total_b > 0:
+                        pct = min(99.9, (done_b / total_b) * 100.0)
+                        rem_sec = max(0.0, (total_b - done_b) / max(speed_bps, 1.0))
+                        job.progress_pct = pct
+                        job.progress_detail = f"{human_bytes(done_b)} / {human_bytes(total_b)}"
+                        body = (
+                            f"📦 **Descomprimiendo en `/ls`**\n"
+                            f"{progress_bar(pct)}\n"
+                            f"├ **Archivo:** `{input_path.name[:52]}`\n"
+                            f"├ **Extraído:** `{human_bytes(done_b)}` / `{human_bytes(total_b)}`\n"
+                            f"└ **Velocidad:** `{human_bytes(speed_bps)}/s` · ETA: `{human_duration(rem_sec)}`"
+                        )
+                    else:
+                        job.progress_detail = f"{human_bytes(done_b)} extraídos"
+                        body = (
+                            f"📦 **Descomprimiendo en `/ls`**\n"
+                            f"`{DIVIDER}`\n"
+                            f"├ **Archivo:** `{input_path.name[:52]}`\n"
+                            f"├ **Extraído:** `{human_bytes(done_b)}`\n"
+                            f"└ **Velocidad:** `{human_bytes(speed_bps)}/s`"
+                        )
+                    await updater.update(body, reply_markup=cancel_kb)
+
                 try:
                     ext_res = await extract_archive(
                         archive_path=input_path,
@@ -799,6 +843,7 @@ class QueueManager:
                         bin_dir=self.config.bin_dir,
                         password=job.archive_password,
                         cancel_event=job.cancel_event,
+                        on_progress=_ext_progress,
                     )
                 except (ArchivePasswordRequiredError, ArchiveWrongPasswordError) as exc:
                     raise RuntimeError(
@@ -822,6 +867,24 @@ class QueueManager:
                     reply_markup=ls_kb,
                     force=True,
                 )
+                return
+
+            if job.action_kind in {"split_raw_stream", "split_raw_stream_gofile"}:
+                metrics = await monitor.stop()
+                target_dest: Literal["telegram", "gofile"] = (
+                    "gofile" if job.action_kind == "split_raw_stream_gofile" else "telegram"
+                )
+                await self._deliver_raw_stream_parts(
+                    job=job,
+                    job_dir=job_dir,
+                    source_path=input_path,
+                    input_size=input_size,
+                    updater=updater,
+                    cancel_kb=cancel_kb,
+                    metrics=metrics,
+                    target=target_dest,
+                )
+                outcome = "Completado con avisos" if collector.has_issues else "Completado"
                 return
 
             # ── Audio directo descargado por URL (yt-dlp -x) ──────────────────
@@ -1646,6 +1709,249 @@ class QueueManager:
             f"{notes_line}"
             f"{usage_line}"
             f"└ **Tiempo total:** `{human_duration(elapsed_total)}`",
+        )
+
+    async def _deliver_raw_stream_parts(
+        self,
+        job: CompressionJob,
+        job_dir: Path,
+        source_path: Path,
+        input_size: int,
+        updater: ProgressUpdater,
+        cancel_kb: Any,
+        metrics: JobResourceMetrics | None = None,
+        target: Literal["telegram", "gofile"] = "telegram",
+    ) -> None:
+        part_bytes = RAW_STREAM_PART_BYTES
+        total_parts = max(1, math.ceil(input_size / part_bytes))
+        pad_w = max(3, len(str(total_parts)))
+        orig_name = source_path.name
+        global_hasher = hashlib.sha256()
+        total_verified_bytes = 0
+        # (part_name, chunk_len, sha256_hex, url, provider)
+        gofile_links: list[tuple[str, int, str, str, str]] = []
+        target_label = "GoFile" if target == "gofile" else "Telegram"
+
+        for idx in range(1, total_parts + 1):
+            if job.cancel_event.is_set():
+                raise JobCancelledError("Envío en partes cancelado.")
+            if not source_path.is_file():
+                raise RuntimeError("El archivo original desapareció antes de terminar.")
+
+            offset = (idx - 1) * part_bytes
+            chunk_len = min(part_bytes, input_size - offset)
+            part_name = f"{orig_name}.{idx:0{pad_w}d}"
+            part_path = job_dir / part_name
+
+            avail_now = await asyncio.to_thread(self._effective_free_bytes)
+            need_now = chunk_len + (100 * 1024 * 1024)
+            if avail_now < need_now:
+                raise RuntimeError(
+                    f"Espacio libre insuficiente para preparar la parte {idx}/{total_parts} "
+                    f"(libre: {human_bytes(avail_now)}, necesario: {human_bytes(need_now)}). "
+                    "El archivo original se conservó intacto."
+                )
+
+            job.phase = f"Preparando Parte {idx}/{total_parts}"
+            job.progress_pct = 0.0
+            slice_t0 = time.monotonic()
+
+            async def _slice_progress(
+                written: int, total_c: int, _idx: int = idx, _name: str = part_name, _t0: float = slice_t0
+            ) -> None:
+                if job.cancel_event.is_set():
+                    raise JobCancelledError("Envío en partes cancelado.")
+                el = max(0.2, time.monotonic() - _t0)
+                spd = written / el
+                pct = (written / max(total_c, 1)) * 100.0
+                job.progress_pct = pct
+                job.progress_detail = f"Cortando {_idx}/{total_parts} · {human_bytes(spd)}/s"
+                await updater.update(
+                    f"✂️ **Preparando Parte `{_idx}/{total_parts}` → {target_label}**\n"
+                    f"`{progress_bar(pct)}`\n"
+                    f"├ **Segmento:** `{_name[:52]}`\n"
+                    f"├ **Leído + SHA-256:** `{human_bytes(written)}` / `{human_bytes(total_c)}`\n"
+                    f"└ **Disco:** `{human_bytes(spd)}/s` · Original intacto hasta finalizar",
+                    reply_markup=cancel_kb,
+                )
+
+            try:
+                await updater.update(
+                    f"✂️ **Preparando Parte `{idx}/{total_parts}` → {target_label}**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Segmento:** `{part_name[:56]}`\n"
+                    f"└ **Tamaño tramo:** `{human_bytes(chunk_len)}` · Extrayendo y calculando SHA-256...",
+                    reply_markup=cancel_kb,
+                    force=True,
+                )
+                _, part_sha = await copy_file_slice(
+                    source_path=source_path,
+                    dest_path=part_path,
+                    offset=offset,
+                    length=chunk_len,
+                    cancel_event=job.cancel_event,
+                    on_progress=_slice_progress,
+                    global_hasher=global_hasher,
+                )
+
+                job.phase = f"Subiendo Parte {idx}/{total_parts} ({target_label})"
+                job.progress_pct = 0.0
+                up_start = time.monotonic()
+
+                async def _up_progress(
+                    current: int, total: int, _idx: int = idx, _name: str = part_name, _start: float = up_start
+                ) -> None:
+                    if job.cancel_event.is_set():
+                        raise JobCancelledError("Subida cancelada.")
+                    elapsed = max(0.5, time.monotonic() - _start)
+                    speed_bps = current / elapsed
+                    pct = (current / max(total, 1)) * 100.0
+                    eta = (total - current) / max(speed_bps, 1.0)
+                    job.progress_pct = pct
+                    job.progress_detail = f"P{_idx}/{total_parts} ({target_label}) · {human_bytes(speed_bps)}/s"
+                    await updater.update(
+                        f"⬆️ **Subiendo Parte `{_idx}/{total_parts}` → {target_label}**\n"
+                        f"`{progress_bar(pct)}`\n"
+                        f"├ **Archivo:** `{_name[:52]}`\n"
+                        f"├ **Subido:** `{human_bytes(current)}` / `{human_bytes(total)}`\n"
+                        f"└ **Velocidad:** `{human_bytes(speed_bps)}/s` · **ETA:** `{human_duration(eta)}`",
+                        reply_markup=cancel_kb,
+                    )
+
+                await updater.update(
+                    f"📦 **Subiendo Parte `{idx}/{total_parts}` → {target_label}**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Archivo:** `{part_name[:56]}`\n"
+                    f"├ **SHA-256:** `{part_sha[:24]}…`\n"
+                    f"└ **Peso:** `{human_bytes(chunk_len)}` · Se borrará este temporal al completar...",
+                    reply_markup=cancel_kb,
+                    force=True,
+                )
+
+                if target == "gofile":
+                    res = await upload_large_file(
+                        file_path=part_path,
+                        preferred_provider="gofile",
+                        config=self.config,
+                        direct_store=self.direct_store,
+                        cancel_event=job.cancel_event,
+                        on_progress=_up_progress,
+                    )
+                    gofile_links.append((part_name, chunk_len, part_sha, res.url, res.provider))
+                else:
+                    await fast_send_video_or_doc(
+                        client=self.client,
+                        chat_id=job.chat_id,
+                        file_path=part_path,
+                        duration=0,
+                        width=0,
+                        height=0,
+                        thumb_path=None,
+                        caption=(
+                            f"🧩 Parte {idx}/{total_parts} · {part_name}\n"
+                            f"📦 {human_bytes(chunk_len)} · SHA-256: {part_sha}"
+                        ),
+                        send_as_doc=True,
+                        cancel_event=job.cancel_event,
+                        on_progress=_up_progress,
+                        workers=self.config.fast_transfer_workers,
+                    )
+                total_verified_bytes += chunk_len
+            finally:
+                with contextlib.suppress(OSError):
+                    part_path.unlink(missing_ok=True)
+
+        if total_verified_bytes != input_size:
+            raise RuntimeError(
+                f"Verificación final fallida ({total_verified_bytes} != {input_size} bytes); el original no fue eliminado."
+            )
+        global_sha = global_hasher.hexdigest()
+
+        # Solo tras confirmar 100% de las partes y bytes, liberar el original
+        deleted_orig = False
+        with contextlib.suppress(OSError):
+            source_path.unlink(missing_ok=True)
+            deleted_orig = not source_path.exists()
+
+        await self.db.record_job_completion(
+            input_size, input_size, delivered_via_link=(target == "gofile")
+        )
+        with contextlib.suppress(Exception):
+            await job.status_message.delete()
+
+        elapsed_total = time.time() - (job.started_at or time.time())
+        clean_note = (
+            "Archivo original eliminado (espacio liberado)"
+            if deleted_orig
+            else "No se pudo borrar el original"
+        )
+        usage_line = (
+            f"├ **Consumo pico:** RAM `{human_bytes(metrics.peak_ram_bytes)}` · CPU `{metrics.peak_cpu_pct:.0f}%` · Disco `{human_bytes(metrics.peak_disk_bytes)}`\n"
+            if metrics is not None
+            else ""
+        )
+
+        if target == "gofile":
+            header = (
+                f"☁️ **Entrega en `{total_parts}` Partes GoFile Completada**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Archivo:** `{orig_name[:64]}`\n"
+                f"├ **Peso total:** `{human_bytes(input_size)}` · **Partes:** `{total_parts}` (`≤ 1.85 GiB` c/u)\n"
+                f"├ **SHA-256 Global:** `{global_sha}`\n"
+                f"├ **Limpieza:** `{clean_note}`\n"
+                f"{usage_line}"
+                f"├ **Tiempo total:** `{human_duration(elapsed_total)}`\n"
+                f"└ **Unir y verificar:** `cat \"{orig_name}\".* > \"{orig_name}\"` · `sha256sum`\n\n"
+            )
+            link_lines = [
+                f"{i}. `{p_name}` (`{human_bytes(p_len)}`)\n"
+                f"   🔗 {p_url} *(via {p_prov})*\n"
+                f"   🔐 `SHA-256: {p_sha}`"
+                for i, (p_name, p_len, p_sha, p_url, p_prov) in enumerate(gofile_links, start=1)
+            ]
+            full_msg = header + "\n".join(link_lines)
+            if len(full_msg) <= 3900:
+                await self.client.send_message(
+                    job.chat_id,
+                    full_msg,
+                    disable_web_page_preview=True,
+                )
+            else:
+                safe_stem = orig_name[:50].rstrip(". ") or "archivo"
+                txt_path = job_dir / f"{safe_stem}_enlaces_sha256.txt"
+                plain_lines = [
+                    f"Archivo: {orig_name} ({human_bytes(input_size)})",
+                    f"SHA-256 Global: {global_sha}",
+                    "",
+                ]
+                for i, (p_name, p_len, p_sha, p_url, p_prov) in enumerate(gofile_links, start=1):
+                    plain_lines.append(f"{i}. {p_name} ({human_bytes(p_len)}) [{p_prov}]")
+                    plain_lines.append(f"   URL: {p_url}")
+                    plain_lines.append(f"   SHA-256: {p_sha}")
+                txt_path.write_text("\n".join(plain_lines), encoding="utf-8")
+                await self.client.send_document(
+                    chat_id=job.chat_id,
+                    document=str(txt_path),
+                    caption=(
+                        f"☁️ {total_parts} Partes GoFile · {orig_name[:48]}\n"
+                        f"SHA-256 Global: {global_sha}"
+                    ),
+                )
+                with contextlib.suppress(OSError):
+                    txt_path.unlink(missing_ok=True)
+            return
+
+        await self.client.send_message(
+            job.chat_id,
+            f"🧩 **Entrega en `{total_parts}` Partes Telegram Completada**\n"
+            f"`{DIVIDER}`\n"
+            f"├ **Archivo:** `{orig_name[:64]}`\n"
+            f"├ **Peso total:** `{human_bytes(input_size)}` · **Partes:** `{total_parts}` (`≤ 1.85 GiB` c/u)\n"
+            f"├ **SHA-256 Global:** `{global_sha}`\n"
+            f"├ **Limpieza:** `{clean_note}`\n"
+            f"{usage_line}"
+            f"├ **Tiempo total:** `{human_duration(elapsed_total)}`\n"
+            f"└ **Unir y verificar:** `7-Zip` / `WinRAR` o `cat \"{orig_name}\".* > \"{orig_name}\"`",
         )
 
     async def _deliver_via_premium_account(

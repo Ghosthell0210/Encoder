@@ -46,10 +46,22 @@ from core.host_extractors import (
 
 logger = logging.getLogger(__name__)
 
-CHUNK_SIZE = 1024 * 1024  # 1 MiB streaming chunks
+CHUNK_SIZE = 1024 * 1024  # 1 MiB download read chunks
+UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024  # 4 MiB upload read chunks (fewer thread dispatches)
+FILE_IO_BUFFER_BYTES = 4 * 1024 * 1024  # 4 MiB OS file buffer
+HTTP_STALL_TIMEOUT_SEC = 90.0
+MAX_HTTP_RESUME_RETRIES = 3
 
 TransferProgressCb = Callable[[int, int], Awaitable[None]]
 TransferStageCb = Callable[[str], Awaitable[None]]
+
+
+class _DownloadStallError(RuntimeError):
+    """La conexión dejó de recibir datos durante demasiado tiempo."""
+
+
+class _RetryableHttpError(RuntimeError):
+    """Error transitorio de red/HTTP apto para reanudación con Range."""
 
 
 @dataclass(slots=True)
@@ -838,7 +850,45 @@ def _check_unexpected_html_stream(ctype: str, first_chunk: bytes, final_url: str
     )
 
 
-async def _stream_with_curl_cffi(
+def _parse_content_range(header_val: str | None) -> tuple[int | None, int | None]:
+    """Parsea Content-Range (ej. 'bytes 100-999/1000' o 'bytes */1000') -> (start, total)."""
+    if not header_val:
+        return None, None
+    m_full = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", header_val.strip(), re.IGNORECASE)
+    if m_full:
+        start = int(m_full.group(1))
+        total_raw = m_full.group(3)
+        total = int(total_raw) if total_raw.isdigit() else None
+        return start, total
+    m_unsat = re.match(r"bytes\s+\*/(\d+)", header_val.strip(), re.IGNORECASE)
+    if m_unsat:
+        return None, int(m_unsat.group(1))
+    return None, None
+
+
+async def _iter_with_stall_watchdog(
+    async_iter: AsyncIterator[bytes],
+    stall_timeout: float = HTTP_STALL_TIMEOUT_SEC,
+) -> AsyncIterator[bytes]:
+    """Envuelve un iterador asíncrono cortando si no llega ningún bloque en stall_timeout seg."""
+    it = async_iter.__aiter__()
+    while True:
+        try:
+            chunk = await asyncio.wait_for(it.__anext__(), timeout=stall_timeout)
+        except StopAsyncIteration:
+            return
+        except asyncio.TimeoutError as exc:
+            raise _DownloadStallError(
+                f"La descarga se detuvo sin recibir datos durante {int(stall_timeout)}s."
+            ) from exc
+        yield chunk
+
+
+def _is_non_retryable_error(exc: Exception) -> bool:
+    return isinstance(exc, (JobCancelledError, HostExtractionError, ValueError))
+
+
+async def _stream_with_curl_cffi_once(
     url: str,
     dest_root: Path,
     max_allowed_bytes: int,
@@ -847,10 +897,15 @@ async def _stream_with_curl_cffi(
     headers: dict[str, str] | None = None,
     cookies: dict[str, str] | None = None,
     forced_filename: str | None = None,
+    resume_path: Path | None = None,
+    resume_offset: int = 0,
 ) -> Path:
     from curl_cffi.requests import AsyncSession
 
     req_headers = {"User-Agent": CHROME_UA, **(headers or {})}
+    if resume_offset > 0:
+        req_headers["Range"] = f"bytes={resume_offset}-"
+
     async with AsyncSession(impersonate="chrome", timeout=None) as session:
         async with session.stream(
             "GET",
@@ -861,53 +916,83 @@ async def _stream_with_curl_cffi(
         ) as resp:
             final_url = str(resp.url)
             await _validate_external_url(final_url)
+
+            if resp.status_code == 416 and resume_offset > 0 and resume_path and resume_path.is_file():
+                _, cr_total = _parse_content_range(resp.headers.get("Content-Range"))
+                if cr_total and resume_offset >= cr_total:
+                    if on_progress:
+                        await on_progress(resume_offset, cr_total)
+                    return resume_path
+                raise _RetryableHttpError("El servidor rechazó el rango solicitado (HTTP 416).")
+
             if resp.status_code >= 400:
                 if resp.status_code in {403, 503}:
                     raise HostExtractionError(
                         f"El servidor bloqueó la descarga (HTTP {resp.status_code}, posible Cloudflare o enlace expirado)."
                     )
-                raise RuntimeError(f"El enlace respondió con error HTTP {resp.status_code}.")
+                if resp.status_code in {408, 429, 500, 502, 504}:
+                    raise _RetryableHttpError(f"Error temporal del servidor HTTP {resp.status_code}.")
+                raise ValueError(f"El enlace respondió con error HTTP {resp.status_code}.")
 
-            cl_raw = resp.headers.get("Content-Length")
-            total = int(cl_raw) if cl_raw and cl_raw.isdigit() else 0
+            is_partial = resp.status_code == 206 and resume_offset > 0 and resume_path is not None
+            actual_offset = 0
+            total = 0
+
+            if is_partial:
+                cr_start, cr_total = _parse_content_range(resp.headers.get("Content-Range"))
+                if cr_start is not None and cr_start != resume_offset:
+                    is_partial = False
+                else:
+                    actual_offset = resume_offset
+                    if cr_total is not None:
+                        total = cr_total
+            if total == 0:
+                cl_raw = resp.headers.get("Content-Length")
+                cl_val = int(cl_raw) if cl_raw and cl_raw.isdigit() else 0
+                total = (actual_offset + cl_val) if (is_partial and cl_val > 0) else cl_val
+
             if total > 0 and total > max_allowed_bytes:
-                raise RuntimeError(
+                raise ValueError(
                     f"El archivo remoto ({total / (1024**3):.2f} GiB) excede el margen de disco seguro."
                 )
 
             ctype = (resp.headers.get("Content-Type") or "").lower()
-            filename = _extract_filename_from_response(
-                final_url, resp.headers, fallback_name=forced_filename
-            )
-            dest_path = (dest_root / filename).resolve()
-            if not str(dest_path).startswith(str(dest_root) + os.sep):
-                raise RuntimeError("Nombre de archivo remoto inválido.")
+            if is_partial and resume_path is not None:
+                dest_path = resume_path
+                open_mode = "ab"
+            else:
+                filename = _extract_filename_from_response(
+                    final_url, resp.headers, fallback_name=forced_filename
+                )
+                dest_path = (dest_root / filename).resolve()
+                if not str(dest_path).startswith(str(dest_root) + os.sep):
+                    raise ValueError("Nombre de archivo remoto inválido.")
+                open_mode = "wb"
 
-            downloaded = 0
+            downloaded = actual_offset
             last_cb = 0.0
             first_checked = False
-            try:
-                with dest_path.open("wb") as fp:
-                    async for chunk in resp.aiter_content():
-                        if cancel_event.is_set():
-                            raise JobCancelledError("Descarga cancelada por el usuario.")
-                        if not chunk:
-                            continue
-                        if not first_checked:
-                            first_checked = True
+            with dest_path.open(open_mode, buffering=FILE_IO_BUFFER_BYTES) as fp:
+                async for chunk in _iter_with_stall_watchdog(resp.aiter_content()):
+                    if cancel_event.is_set():
+                        raise JobCancelledError("Descarga cancelada por el usuario.")
+                    if not chunk:
+                        continue
+                    if not first_checked:
+                        first_checked = True
+                        if not is_partial:
                             _check_unexpected_html_stream(ctype, chunk, final_url=final_url)
-                        fp.write(chunk)
-                        downloaded += len(chunk)
-                        if downloaded > max_allowed_bytes:
-                            raise RuntimeError("La descarga excedió el límite de espacio libre seguro.")
-                        if on_progress:
-                            now = time.monotonic()
-                            if (total > 0 and downloaded >= total) or (now - last_cb) >= 0.7:
-                                last_cb = now
-                                await on_progress(downloaded, total)
-            except Exception:
-                dest_path.unlink(missing_ok=True)
-                raise
+                        elif "text/html" in ctype:
+                            _check_unexpected_html_stream(ctype, chunk, final_url=final_url)
+                    fp.write(chunk)
+                    downloaded += len(chunk)
+                    if downloaded > max_allowed_bytes:
+                        raise ValueError("La descarga excedió el límite de espacio libre seguro.")
+                    if on_progress:
+                        now = time.monotonic()
+                        if (total > 0 and downloaded >= total) or (now - last_cb) >= 0.5:
+                            last_cb = now
+                            await on_progress(downloaded, total)
 
             if downloaded == 0:
                 dest_path.unlink(missing_ok=True)
@@ -915,6 +1000,187 @@ async def _stream_with_curl_cffi(
             if on_progress:
                 await on_progress(downloaded, total or downloaded)
             return dest_path
+
+
+async def _stream_with_aiohttp_once(
+    url: str,
+    dest_root: Path,
+    max_allowed_bytes: int,
+    cancel_event: asyncio.Event,
+    on_progress: TransferProgressCb | None,
+    headers: dict[str, str] | None = None,
+    cookies: dict[str, str] | None = None,
+    forced_filename: str | None = None,
+    resume_path: Path | None = None,
+    resume_offset: int = 0,
+) -> tuple[Path, bool]:
+    """Ejecuta un intento de descarga con aiohttp. Devuelve (path, fallback_to_curl)."""
+    timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=HTTP_STALL_TIMEOUT_SEC)
+    req_headers = {"User-Agent": CHROME_UA, **(headers or {})}
+    if resume_offset > 0:
+        req_headers["Range"] = f"bytes={resume_offset}-"
+
+    async with aiohttp.ClientSession(
+        timeout=timeout, headers=req_headers, cookies=cookies
+    ) as session:
+        async with session.get(url, allow_redirects=True) as resp:
+            final_url = str(resp.url)
+            await _validate_external_url(final_url)
+
+            if resp.status == 416 and resume_offset > 0 and resume_path and resume_path.is_file():
+                _, cr_total = _parse_content_range(resp.headers.get("Content-Range"))
+                if cr_total and resume_offset >= cr_total:
+                    if on_progress:
+                        await on_progress(resume_offset, cr_total)
+                    return resume_path, False
+                raise _RetryableHttpError("El servidor rechazó el rango solicitado (HTTP 416).")
+
+            if resp.status in {403, 503} and (
+                has_curl_cffi() or await asyncio.to_thread(ensure_curl_cffi)
+            ):
+                logger.info(
+                    "HTTP %s con aiohttp; cambiando descarga directa a curl-cffi...", resp.status
+                )
+                return Path(), True
+
+            if resp.status >= 400:
+                if resp.status in {408, 429, 500, 502, 504}:
+                    raise _RetryableHttpError(f"Error temporal del servidor HTTP {resp.status}.")
+                raise ValueError(f"El enlace respondió con error HTTP {resp.status}.")
+
+            is_partial = resp.status == 206 and resume_offset > 0 and resume_path is not None
+            actual_offset = 0
+            total = 0
+
+            if is_partial:
+                cr_start, cr_total = _parse_content_range(resp.headers.get("Content-Range"))
+                if cr_start is not None and cr_start != resume_offset:
+                    is_partial = False
+                else:
+                    actual_offset = resume_offset
+                    if cr_total is not None:
+                        total = cr_total
+            if total == 0:
+                cl_val = int(resp.headers.get("Content-Length") or 0)
+                total = (actual_offset + cl_val) if (is_partial and cl_val > 0) else cl_val
+
+            if total > 0 and total > max_allowed_bytes:
+                raise ValueError(
+                    f"El archivo remoto ({total / (1024**3):.2f} GiB) excede el margen de disco seguro."
+                )
+
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if is_partial and resume_path is not None:
+                dest_path = resume_path
+                open_mode = "ab"
+            else:
+                filename = _extract_filename_from_response(
+                    final_url, resp.headers, fallback_name=forced_filename
+                )
+                dest_path = (dest_root / filename).resolve()
+                if not str(dest_path).startswith(str(dest_root) + os.sep):
+                    raise ValueError("Nombre de archivo remoto inválido.")
+                open_mode = "wb"
+
+            downloaded = actual_offset
+            last_cb = 0.0
+            first_checked = False
+            with dest_path.open(open_mode, buffering=FILE_IO_BUFFER_BYTES) as fp:
+                async for chunk in _iter_with_stall_watchdog(resp.content.iter_chunked(CHUNK_SIZE)):
+                    if cancel_event.is_set():
+                        raise JobCancelledError("Descarga cancelada por el usuario.")
+                    if not chunk:
+                        continue
+                    if not first_checked:
+                        first_checked = True
+                        if not is_partial:
+                            _check_unexpected_html_stream(ctype, chunk, final_url=final_url)
+                        elif "text/html" in ctype:
+                            _check_unexpected_html_stream(ctype, chunk, final_url=final_url)
+                    fp.write(chunk)
+                    downloaded += len(chunk)
+                    if downloaded > max_allowed_bytes:
+                        raise ValueError("La descarga excedió el límite de espacio libre seguro.")
+                    if on_progress:
+                        now = time.monotonic()
+                        if (total > 0 and downloaded >= total) or (now - last_cb) >= 0.5:
+                            last_cb = now
+                            await on_progress(downloaded, total)
+
+            if downloaded == 0:
+                dest_path.unlink(missing_ok=True)
+                raise RuntimeError("El enlace devolvió un archivo vacío.")
+            if on_progress:
+                await on_progress(downloaded, total or downloaded)
+            return dest_path, False
+
+
+def _find_partial_download(dest_root: Path) -> Path | None:
+    if not dest_root.exists():
+        return None
+    candidates = [p for p in dest_root.iterdir() if p.is_file() and p.stat().st_size > 0]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda p: p.stat().st_size)
+
+
+async def _stream_with_curl_cffi(
+    url: str,
+    dest_root: Path,
+    max_allowed_bytes: int,
+    cancel_event: asyncio.Event,
+    on_progress: TransferProgressCb | None,
+    headers: dict[str, str] | None = None,
+    cookies: dict[str, str] | None = None,
+    forced_filename: str | None = None,
+) -> Path:
+    dest_root.mkdir(parents=True, exist_ok=True)
+    resume_path: Path | None = None
+    last_exc: Exception | None = None
+
+    for attempt in range(MAX_HTTP_RESUME_RETRIES + 1):
+        if cancel_event.is_set():
+            raise JobCancelledError("Descarga cancelada por el usuario.")
+        if resume_path is None:
+            resume_path = _find_partial_download(dest_root)
+        resume_offset = resume_path.stat().st_size if (resume_path and resume_path.is_file()) else 0
+        try:
+            return await _stream_with_curl_cffi_once(
+                url=url,
+                dest_root=dest_root,
+                max_allowed_bytes=max_allowed_bytes,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+                headers=headers,
+                cookies=cookies,
+                forced_filename=forced_filename,
+                resume_path=resume_path,
+                resume_offset=resume_offset,
+            )
+        except Exception as exc:
+            last_exc = exc
+            if _is_non_retryable_error(exc) or attempt >= MAX_HTTP_RESUME_RETRIES:
+                _cleanup_dir_files(dest_root)
+                if isinstance(exc, ValueError):
+                    raise RuntimeError(str(exc)) from exc
+                raise
+            if resume_path is None:
+                resume_path = _find_partial_download(dest_root)
+            cur_bytes = resume_path.stat().st_size if (resume_path and resume_path.is_file()) else 0
+            wait_sec = 2 * (attempt + 1)
+            logger.warning(
+                "Corte de descarga curl-cffi (intento %d/%d, %.1f MiB guardados): %s — reanudando en %ds...",
+                attempt + 1,
+                MAX_HTTP_RESUME_RETRIES + 1,
+                cur_bytes / (1024 * 1024),
+                exc,
+                wait_sec,
+            )
+            await asyncio.sleep(wait_sec)
+
+    _cleanup_dir_files(dest_root)
+    assert last_exc is not None
+    raise last_exc
 
 
 async def _download_http_direct(
@@ -929,6 +1195,7 @@ async def _download_http_direct(
     forced_filename: str | None = None,
 ) -> Path:
     dest_root = dest_dir.resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
     if prefer_curl_cffi and (has_curl_cffi() or await asyncio.to_thread(ensure_curl_cffi)):
         return await _stream_with_curl_cffi(
             url=url,
@@ -941,74 +1208,64 @@ async def _download_http_direct(
             forced_filename=forced_filename,
         )
 
-    timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=120)
-    req_headers = {"User-Agent": CHROME_UA, **(headers or {})}
+    resume_path: Path | None = None
+    last_exc: Exception | None = None
 
-    try:
-        async with aiohttp.ClientSession(
-            timeout=timeout, headers=req_headers, cookies=cookies
-        ) as session:
-            async with session.get(url, allow_redirects=True) as resp:
-                await _validate_external_url(str(resp.url))
-                if resp.status in {403, 503} and (
-                    has_curl_cffi() or await asyncio.to_thread(ensure_curl_cffi)
-                ):
-                    logger.info("HTTP %s con aiohttp; reintentando descarga directa con curl-cffi...", resp.status)
-                    return await _stream_with_curl_cffi(
-                        url=url,
-                        dest_root=dest_root,
-                        max_allowed_bytes=max_allowed_bytes,
-                        cancel_event=cancel_event,
-                        on_progress=on_progress,
-                        headers=headers,
-                        cookies=cookies,
-                        forced_filename=forced_filename,
-                    )
-                if resp.status >= 400:
-                    raise RuntimeError(f"El enlace respondió con error HTTP {resp.status}.")
-
-                total = int(resp.headers.get("Content-Length") or 0)
-                if total > 0 and total > max_allowed_bytes:
-                    raise RuntimeError(
-                        f"El archivo remoto ({total / (1024**3):.2f} GiB) excede el margen de disco seguro."
-                    )
-
-                ctype = (resp.headers.get("Content-Type") or "").lower()
-                filename = _extract_filename_from_response(
-                    str(resp.url), resp.headers, fallback_name=forced_filename
+    for attempt in range(MAX_HTTP_RESUME_RETRIES + 1):
+        if cancel_event.is_set():
+            raise JobCancelledError("Descarga cancelada por el usuario.")
+        if resume_path is None:
+            resume_path = _find_partial_download(dest_root)
+        resume_offset = resume_path.stat().st_size if (resume_path and resume_path.is_file()) else 0
+        try:
+            out_path, switch_to_curl = await _stream_with_aiohttp_once(
+                url=url,
+                dest_root=dest_root,
+                max_allowed_bytes=max_allowed_bytes,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+                headers=headers,
+                cookies=cookies,
+                forced_filename=forced_filename,
+                resume_path=resume_path,
+                resume_offset=resume_offset,
+            )
+            if switch_to_curl:
+                return await _stream_with_curl_cffi(
+                    url=url,
+                    dest_root=dest_root,
+                    max_allowed_bytes=max_allowed_bytes,
+                    cancel_event=cancel_event,
+                    on_progress=on_progress,
+                    headers=headers,
+                    cookies=cookies,
+                    forced_filename=forced_filename,
                 )
-                dest_path = (dest_root / filename).resolve()
-                if not str(dest_path).startswith(str(dest_root) + os.sep):
-                    raise RuntimeError("Nombre de archivo remoto inválido.")
+            return out_path
+        except Exception as exc:
+            last_exc = exc
+            if _is_non_retryable_error(exc) or attempt >= MAX_HTTP_RESUME_RETRIES:
+                _cleanup_dir_files(dest_root)
+                if isinstance(exc, ValueError):
+                    raise RuntimeError(str(exc)) from exc
+                raise
+            if resume_path is None:
+                resume_path = _find_partial_download(dest_root)
+            cur_bytes = resume_path.stat().st_size if (resume_path and resume_path.is_file()) else 0
+            wait_sec = 2 * (attempt + 1)
+            logger.warning(
+                "Corte de descarga HTTP (intento %d/%d, %.1f MiB guardados): %s — reanudando en %ds...",
+                attempt + 1,
+                MAX_HTTP_RESUME_RETRIES + 1,
+                cur_bytes / (1024 * 1024),
+                exc,
+                wait_sec,
+            )
+            await asyncio.sleep(wait_sec)
 
-                downloaded = 0
-                first_checked = False
-                try:
-                    with dest_path.open("wb") as fp:
-                        async for chunk in resp.content.iter_chunked(CHUNK_SIZE):
-                            if cancel_event.is_set():
-                                raise JobCancelledError("Descarga cancelada por el usuario.")
-                            if not chunk:
-                                continue
-                            if not first_checked:
-                                first_checked = True
-                                _check_unexpected_html_stream(ctype, chunk, final_url=str(resp.url))
-                            fp.write(chunk)
-                            downloaded += len(chunk)
-                            if downloaded > max_allowed_bytes:
-                                raise RuntimeError("La descarga excedió el límite de espacio libre seguro.")
-                            if on_progress:
-                                await on_progress(downloaded, total)
-                except Exception:
-                    dest_path.unlink(missing_ok=True)
-                    raise
-
-                if downloaded == 0:
-                    dest_path.unlink(missing_ok=True)
-                    raise RuntimeError("El enlace devolvió un archivo vacío.")
-                return dest_path
-    except HostExtractionError:
-        raise
+    _cleanup_dir_files(dest_root)
+    assert last_exc is not None
+    raise last_exc
 
 
 _YTDLP_VIDEO_EXTS = {".webm", ".mkv", ".mp4", ".mov", ".m4v", ".avi", ".ts", ".flv"}
@@ -1517,18 +1774,22 @@ class _AsyncFileStreamer:
         self.cancel_event = cancel_event
         self.on_progress = on_progress
         self.sent = 0
+        self._last_cb = 0.0
 
     async def iter_chunks(self) -> AsyncIterator[bytes]:
-        with self.file_path.open("rb") as fp:
+        with self.file_path.open("rb", buffering=FILE_IO_BUFFER_BYTES) as fp:
             while True:
                 if self.cancel_event.is_set():
                     raise JobCancelledError("Subida cancelada por el usuario.")
-                chunk = await asyncio.to_thread(fp.read, CHUNK_SIZE)
+                chunk = await asyncio.to_thread(fp.read, UPLOAD_CHUNK_SIZE)
                 if not chunk:
                     break
                 self.sent += len(chunk)
                 if self.on_progress:
-                    await self.on_progress(self.sent, self.total_size)
+                    now = time.monotonic()
+                    if self.sent >= self.total_size or (now - self._last_cb) >= 0.5:
+                        self._last_cb = now
+                        await self.on_progress(self.sent, self.total_size)
                 yield chunk
 
 

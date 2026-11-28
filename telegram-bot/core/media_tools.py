@@ -9,9 +9,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
-from collections.abc import Callable
+import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from core.ffmpeg_engine import JobCancelledError, _terminate_process
 from core.job_log_capture import record_current_job_ffmpeg_line
@@ -19,6 +20,7 @@ from core.media_probe import MediaInfo, probe_audio_duration
 
 MP4_COMPATIBLE_AUDIO = {"aac", "mp3", "opus", "ac3", "eac3", "alac", "mp4a", "mp2"}
 MP4_COMPATIBLE_VIDEO = {"h264", "hevc", "h265", "av1", "mpeg4", "vp9"}
+RAW_STREAM_PART_BYTES = 1900 * 1024 * 1024  # ~1.85 GiB (margen seguro bajo 2 GB de Telegram)
 
 
 def _safe_stem(raw: str) -> str:
@@ -494,3 +496,74 @@ async def split_video_for_telegram(
         final_parts.append(dest_part)
 
     return final_parts
+
+
+async def copy_file_slice(
+    source_path: Path,
+    dest_path: Path,
+    offset: int,
+    length: int,
+    cancel_event: asyncio.Event,
+    on_progress: Callable[[int, int], Awaitable[None]] | None = None,
+    chunk_bytes: int = 4 * 1024 * 1024,
+    global_hasher: Any | None = None,
+) -> tuple[Path, str]:
+    """Copia un tramo binario exacto [offset, offset + length) con verificación de bytes y SHA-256."""
+    import hashlib
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    loop = asyncio.get_running_loop()
+    part_hasher = hashlib.sha256()
+
+    def _consume(fut: asyncio.Future[Any]) -> None:
+        with contextlib.suppress(Exception):
+            fut.exception()
+
+    def _sync_copy() -> str:
+        written = 0
+        last_cb = 0.0
+        with source_path.open("rb", buffering=chunk_bytes) as src, dest_path.open(
+            "wb", buffering=chunk_bytes
+        ) as dst:
+            src.seek(offset)
+            while written < length:
+                if cancel_event.is_set():
+                    raise JobCancelledError("Corte de parte cancelado por el usuario.")
+                to_read = min(chunk_bytes, length - written)
+                buf = src.read(to_read)
+                if not buf:
+                    break
+                dst.write(buf)
+                part_hasher.update(buf)
+                if global_hasher is not None:
+                    global_hasher.update(buf)
+                written += len(buf)
+                if on_progress:
+                    now = time.monotonic()
+                    if written >= length or (now - last_cb) >= 0.7:
+                        last_cb = now
+                        fut = asyncio.run_coroutine_threadsafe(
+                            on_progress(written, length), loop
+                        )
+                        fut.add_done_callback(_consume)
+        if written != length:
+            raise RuntimeError(
+                f"Lectura incompleta al cortar parte ({written} != {length} bytes); archivo origen conservado."
+            )
+        actual_size = dest_path.stat().st_size
+        if actual_size != length:
+            raise RuntimeError(
+                f"Verificación de tamaño fallida en parte ({actual_size} != {length} bytes); archivo origen conservado."
+            )
+        return part_hasher.hexdigest()
+
+    try:
+        part_sha = await asyncio.to_thread(_sync_copy)
+    except Exception:
+        dest_path.unlink(missing_ok=True)
+        raise
+
+    if on_progress:
+        with contextlib.suppress(Exception):
+            await on_progress(length, length)
+    return dest_path, part_sha

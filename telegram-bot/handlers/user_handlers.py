@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import re
 import secrets
 import shutil
@@ -30,6 +31,7 @@ from core.database import Database
 from core.ffmpeg_engine import CompressionOptions, parse_timestamp
 from core.host_extractors import HostExtractionError, ResolvedHostDownload, identify_file_host
 from core.media_probe import MediaInfo, probe_media
+from core.media_tools import RAW_STREAM_PART_BYTES
 from core.queue_manager import ActionKind, ActiveSessionInfo, CompressionJob, QueueManager
 from core.torrent_downloader import is_magnet_link, is_torrent_url
 from core.ui_helpers import (
@@ -42,6 +44,7 @@ from core.ui_helpers import (
     build_ls_item_keyboard,
     build_ls_keyboard,
     build_main_config_keyboard,
+    build_over2gb_url_choice_keyboard,
     build_presets_keyboard,
     build_start_keyboard,
     build_target_size_keyboard,
@@ -755,6 +758,32 @@ def register_user_handlers(
                     or (show_over_2gb and can_split_over_2gb)
                 )
             )
+            if show_over_2gb and (is_non_video_direct or (url_info is not None and url_info.is_direct)):
+                tok = secrets.token_hex(5)
+                est_parts = max(1, math.ceil(est_for_2gb / RAW_STREAM_PART_BYTES))
+                is_arc = is_archive_file(Path(final_name))
+                archive_drafts[tok] = ArchiveDraft(
+                    token=tok,
+                    user_id=user_id,
+                    user_label=user_label,
+                    chat_id=message.chat.id,
+                    filename=final_name,
+                    file_size=est_for_2gb,
+                    source_url=url_text,
+                    resolved_host=url_info.resolved_host if url_info else None,
+                    prompt_message=probe_msg,
+                )
+                with contextlib.suppress(Exception):
+                    await probe_msg.edit_text(
+                        f"📦 **Archivo > 2 GB Detectado (`{human_bytes(est_for_2gb)}`)**\n"
+                        f"`{DIVIDER}`\n"
+                        f"├ **Archivo:** `{final_name[:58]}`\n"
+                        f"├ **Partes estimadas:** `{est_parts}` × `≤ 1.85 GiB` *(verificación SHA-256)*\n"
+                        f"└ **Elige cómo quieres procesarlo o entregarlo:**",
+                        reply_markup=build_over2gb_url_choice_keyboard(tok, is_archive=is_arc),
+                    )
+                return
+
             if not has_choices or auto_mode or is_non_video_direct:
                 await _enqueue_leech_job(
                     message=message,
@@ -2357,12 +2386,14 @@ def register_user_handlers(
             f"├ **Ruta:** `{path_label}`\n"
             f"{body_lines}"
         )
+        video_count = sum(1 for e in entries if e.kind == "video")
         kb = build_ls_keyboard(
             tok=state.token,
             entries=entries,
             page=state.page,
             total_pages=total_pages,
             has_parent=bool(norm_rel),
+            video_count=video_count,
         )
         return text, kb
 
@@ -2542,6 +2573,93 @@ def register_user_handlers(
             status_message=query.message,
         )
 
+    @app.on_callback_query(filters.regex(r"^ovurl:(tg|gf|link|save|extract|discard):"))
+    async def cb_over2gb_url_choice(_client: Client, query: CallbackQuery) -> None:
+        parts = query.data.split(":", 2)
+        if len(parts) < 3:
+            await query.answer()
+            return
+        action, tok = parts[1], parts[2]
+        draft = archive_drafts.get(tok)
+        if not draft:
+            await query.answer("Esta opción expiró. Reenvía el enlace.", show_alert=True)
+            return
+        if query.from_user.id != draft.user_id and query.from_user.id != config.owner_id:
+            await query.answer("Solo quien envió el enlace puede elegir.", show_alert=True)
+            return
+
+        archive_drafts.pop(tok, None)
+        if action == "discard":
+            await query.answer("Cancelado")
+            with contextlib.suppress(Exception):
+                await query.message.edit_text("✖ Enlace > 2 GB cancelado.")
+            return
+
+        if action in {"save", "extract"}:
+            await query.answer("Encolando...")
+            await _enqueue_workspace_job(
+                message=query.message,
+                user_id=draft.user_id,
+                user_label=draft.user_label,
+                filename=draft.filename,
+                file_size=draft.file_size,
+                action_kind="extract_to_workspace" if action == "extract" else "save_to_workspace",
+                source_url=draft.source_url,
+                resolved_host=draft.resolved_host,
+                status_message=query.message,
+            )
+            return
+
+        opts, _ = await _load_user_options(draft.user_id)
+        if action == "link":
+            await query.answer("Subirá a GoFile entero...")
+            await _enqueue_leech_job(
+                message=query.message,
+                user_id=draft.user_id,
+                user_label=draft.user_label,
+                filename=draft.filename,
+                file_size=draft.file_size,
+                opts=opts,
+                source_url=draft.source_url,
+                status_message=query.message,
+                expect_video=False,
+                source_is_direct=True,
+                over_2gb_mode="link",
+                resolved_host=draft.resolved_host,
+            )
+            return
+
+        dest_label = "GoFile" if action == "gf" else "Telegram"
+        act_kind: ActionKind = "split_raw_stream_gofile" if action == "gf" else "split_raw_stream"
+        total_parts = max(1, math.ceil(draft.file_size / RAW_STREAM_PART_BYTES))
+        job_id = secrets.token_hex(4)
+        job = CompressionJob(
+            job_id=job_id,
+            user_id=draft.user_id,
+            user_label=draft.user_label,
+            chat_id=draft.chat_id,
+            status_message=query.message,
+            filename=draft.filename,
+            options=opts,
+            source_url=draft.source_url,
+            resolved_host=draft.resolved_host,
+            expected_size=draft.file_size,
+            action_kind=act_kind,
+            expect_video=False,
+            source_is_direct=True,
+        )
+        pos = await queue_mgr.enqueue(job)
+        await query.answer(f"Encolado (#{pos})")
+        with contextlib.suppress(Exception):
+            await query.message.edit_text(
+                f"🧩 **Partes .001 → {dest_label} · En Cola (#{pos})**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Archivo:** `{draft.filename[:56]}` (`{human_bytes(draft.file_size)}`)\n"
+                f"├ **Partes:** `{total_parts}` × `≤ 1.85 GiB` · **SHA-256:** `Activo`\n"
+                f"└ **Trabajo:** `{job_id}`",
+                reply_markup=build_job_cancel_keyboard(job_id),
+            )
+
     @app.on_callback_query(filters.regex(r"^ls:"))
     async def cb_ls(_client: Client, query: CallbackQuery) -> None:
         user_id = query.from_user.id
@@ -2632,6 +2750,78 @@ def register_user_handlers(
             text, kb = await _render_ls_view(state)
             with contextlib.suppress(Exception):
                 await query.message.edit_text(text, reply_markup=kb)
+            return
+
+        if action == "batch":
+            _, fresh_entries = await asyncio.to_thread(
+                list_workspace_dir, config.workspace_dir, state.rel_path
+            )
+            state.entries = fresh_entries
+            videos = [e for e in fresh_entries if e.kind == "video"]
+            if not videos:
+                await query.answer("No hay videos en esta carpeta.", show_alert=True)
+                text, kb = await _render_ls_view(state)
+                with contextlib.suppress(Exception):
+                    await query.message.edit_text(text, reply_markup=kb)
+                return
+
+            opts, _ = await _load_user_options(user_id)
+            user_label = _format_user_label(query.from_user)
+            queued_count = 0
+            first_pos: int | None = None
+            last_pos: int | None = None
+            for vid in videos:
+                try:
+                    vid_path = resolve_workspace_path(config.workspace_dir, vid.rel_path)
+                except ValueError:
+                    continue
+                if not vid_path.is_file():
+                    continue
+                job_id = secrets.token_hex(4)
+                status_msg = await query.message.reply_text(
+                    f"🎬 **En Cola (Lote `/ls`)**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Video:** `{vid.name[:56]}`\n"
+                    f"├ **Peso:** `{human_bytes(vid.size_bytes)}`\n"
+                    f"└ **Trabajo:** `{job_id}` · Esperando turno...",
+                    reply_markup=build_job_cancel_keyboard(job_id),
+                )
+                job = CompressionJob(
+                    job_id=job_id,
+                    user_id=user_id,
+                    user_label=user_label,
+                    chat_id=query.message.chat.id,
+                    status_message=status_msg,
+                    filename=vid.name,
+                    options=opts,
+                    local_source_path=vid_path,
+                    expected_size=vid.size_bytes,
+                    action_kind="compress",
+                    source_is_direct=True,
+                )
+                pos = await queue_mgr.enqueue(job)
+                if first_pos is None:
+                    first_pos = pos
+                last_pos = pos
+                queued_count += 1
+
+            if queued_count == 0:
+                await query.answer("Los videos ya no existen en el disco.", show_alert=True)
+                return
+            await query.answer(f"{queued_count} videos encolados")
+            path_label = f"/{state.rel_path}" if state.rel_path else "/ (raíz)"
+            pos_note = (
+                f"#{first_pos}"
+                if first_pos == last_pos
+                else f"#{first_pos} → #{last_pos}"
+            )
+            await query.message.reply_text(
+                f"📦 **Lote `/ls` Encolado**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Carpeta:** `{path_label}`\n"
+                f"├ **Videos:** `{queued_count}` · **Turnos:** `{pos_note}`\n"
+                f"└ **Preset:** {_format_saved_preset_line(opts)}"
+            )
             return
 
         if len(parts) < 4:
@@ -2786,6 +2976,73 @@ def register_user_handlers(
                 f"{title_map[action]} · En cola\n"
                 f"`{DIVIDER}`\n"
                 f"├ **Archivo:** `{entry.name[:56]}`\n"
+                f"└ **Trabajo:** `{job_id}`",
+                reply_markup=build_job_cancel_keyboard(job_id),
+            )
+            job = CompressionJob(
+                job_id=job_id,
+                user_id=user_id,
+                user_label=_format_user_label(query.from_user),
+                chat_id=query.message.chat.id,
+                status_message=status_msg,
+                filename=entry.name,
+                options=opts,
+                local_source_path=target_path,
+                expected_size=entry.size_bytes,
+                action_kind=act_kind,
+                source_is_direct=True,
+            )
+            pos = await queue_mgr.enqueue(job)
+            await query.answer(f"Encolado (#{pos})")
+            return
+
+        if action == "rawsplitask":
+            dest_code = parts[4] if len(parts) >= 5 else "tg"
+            if dest_code not in {"tg", "gf"}:
+                dest_code = "tg"
+            dest_label = "GoFile" if dest_code == "gf" else "Telegram"
+            total_parts = max(1, math.ceil(entry.size_bytes / RAW_STREAM_PART_BYTES))
+            free_b = await asyncio.to_thread(queue_mgr._effective_free_bytes)
+            await query.answer()
+            confirm_kb = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            f"✅ Confirmar {dest_label} ({total_parts} partes)",
+                            callback_data=f"ls:rawsplitok:{tok}:{idx}:{dest_code}",
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton("✖ Cancelar", callback_data=f"ls:open:{tok}:{idx}"),
+                    ],
+                ]
+            )
+            with contextlib.suppress(Exception):
+                await query.message.edit_text(
+                    f"🧩 **Envío en Partes (`.001`) → `{dest_label}`**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Archivo:** `{entry.name[:60]}`\n"
+                    f"├ **Peso total:** `{human_bytes(entry.size_bytes)}`\n"
+                    f"├ **Partes:** `{total_parts}` bloques de `≤ 1.85 GiB`\n"
+                    f"├ **Integridad:** `Verificación de bytes + SHA-256 por parte y global`\n"
+                    f"├ **Espacio libre:** `{human_bytes(free_b)}` *(solo necesita ~2.1 GiB)*\n"
+                    f"└ **Limpieza:** El archivo original de `/ls` **se borrará automáticamente** al terminar las `{total_parts}` subidas *(si falla o cancelas, se mantiene intacto)*.",
+                    reply_markup=confirm_kb,
+                )
+            return
+
+        if action == "rawsplitok":
+            dest_code = parts[4] if len(parts) >= 5 else "tg"
+            dest_label = "GoFile" if dest_code == "gf" else "Telegram"
+            act_kind: ActionKind = "split_raw_stream_gofile" if dest_code == "gf" else "split_raw_stream"
+            opts, _ = await _load_user_options(user_id)
+            total_parts = max(1, math.ceil(entry.size_bytes / RAW_STREAM_PART_BYTES))
+            job_id = secrets.token_hex(4)
+            status_msg = await query.message.reply_text(
+                f"🧩 **Partes .001 → {dest_label} (`/ls`) · En cola**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Archivo:** `{entry.name[:56]}`\n"
+                f"├ **Partes:** `{total_parts}` × `≤ 1.85 GiB` · `SHA-256`\n"
                 f"└ **Trabajo:** `{job_id}`",
                 reply_markup=build_job_cancel_keyboard(job_id),
             )

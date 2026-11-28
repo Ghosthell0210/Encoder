@@ -973,6 +973,7 @@ def build_ls_keyboard(
     page: int,
     total_pages: int,
     has_parent: bool,
+    video_count: int = 0,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     icon_map = {
@@ -1007,6 +1008,16 @@ def build_ls_keyboard(
             nav_row.append(InlineKeyboardButton("Sig ▶", callback_data=f"ls:page:{tok}:{page + 1}"))
         rows.append(nav_row)
 
+    if video_count > 0:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"🎬 Comprimir todos ({video_count})",
+                    callback_data=f"ls:batch:{tok}",
+                )
+            ]
+        )
+
     ctrl_row: list[InlineKeyboardButton] = []
     if has_parent:
         ctrl_row.append(InlineKeyboardButton("⬅ Subir", callback_data=f"ls:up:{tok}"))
@@ -1032,6 +1043,18 @@ def build_ls_item_keyboard(
                 InlineKeyboardButton("🔑 Con contraseña", callback_data=f"ls:extractpw:{tok}:{idx}"),
             ]
         )
+        if is_over_2gb:
+            rows.append(
+                [
+                    InlineKeyboardButton("🧩 Partes Telegram", callback_data=f"ls:rawsplitask:{tok}:{idx}:tg"),
+                    InlineKeyboardButton("☁️ Partes GoFile", callback_data=f"ls:rawsplitask:{tok}:{idx}:gf"),
+                ]
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton("🔗 Subir Enlace Entero", callback_data=f"ls:send:{tok}:{idx}"),
+                ]
+            )
     elif entry.kind == "video":
         rows.append(
             [
@@ -1042,28 +1065,59 @@ def build_ls_item_keyboard(
         if is_over_2gb and can_split:
             rows.append(
                 [
-                    InlineKeyboardButton("✂️ Partes (<1.9 GB)", callback_data=f"ls:split:{tok}:{idx}"),
-                    InlineKeyboardButton("🔗 Subir Enlace", callback_data=f"ls:send:{tok}:{idx}"),
+                    InlineKeyboardButton("✂️ Partes Video (<1.9 GB)", callback_data=f"ls:split:{tok}:{idx}"),
+                    InlineKeyboardButton("🔗 Subir Enlace Entero", callback_data=f"ls:send:{tok}:{idx}"),
+                ]
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton("🧩 Partes Telegram", callback_data=f"ls:rawsplitask:{tok}:{idx}:tg"),
+                    InlineKeyboardButton("☁️ Partes GoFile", callback_data=f"ls:rawsplitask:{tok}:{idx}:gf"),
+                ]
+            )
+        elif is_over_2gb:
+            rows.append(
+                [
+                    InlineKeyboardButton("🧩 Partes Telegram", callback_data=f"ls:rawsplitask:{tok}:{idx}:tg"),
+                    InlineKeyboardButton("☁️ Partes GoFile", callback_data=f"ls:rawsplitask:{tok}:{idx}:gf"),
+                ]
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton("🔗 Subir Enlace Entero", callback_data=f"ls:send:{tok}:{idx}"),
                 ]
             )
         else:
             rows.append(
                 [
                     InlineKeyboardButton(
-                        "🔗 Subir Enlace (>2 GB)" if is_over_2gb else "📤 Enviar a Telegram",
+                        "📤 Enviar a Telegram",
                         callback_data=f"ls:send:{tok}:{idx}",
                     )
                 ]
             )
     else:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    "🔗 Subir Enlace (>2 GB)" if is_over_2gb else "📤 Enviar a Telegram",
-                    callback_data=f"ls:send:{tok}:{idx}",
-                )
-            ]
-        )
+        if is_over_2gb:
+            rows.append(
+                [
+                    InlineKeyboardButton("🧩 Partes Telegram", callback_data=f"ls:rawsplitask:{tok}:{idx}:tg"),
+                    InlineKeyboardButton("☁️ Partes GoFile", callback_data=f"ls:rawsplitask:{tok}:{idx}:gf"),
+                ]
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton("🔗 Subir Enlace Entero", callback_data=f"ls:send:{tok}:{idx}"),
+                ]
+            )
+        else:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        "📤 Enviar a Telegram",
+                        callback_data=f"ls:send:{tok}:{idx}",
+                    )
+                ]
+            )
 
     rows.append(
         [
@@ -1071,6 +1125,27 @@ def build_ls_item_keyboard(
             InlineKeyboardButton("⬅ Volver a /ls", callback_data=f"ls:refresh:{tok}"),
         ]
     )
+    return InlineKeyboardMarkup(rows)
+
+
+def build_over2gb_url_choice_keyboard(tok: str, is_archive: bool = False) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton("🧩 Partes Telegram (.001)", callback_data=f"ovurl:tg:{tok}"),
+            InlineKeyboardButton("☁️ Partes GoFile (.001)", callback_data=f"ovurl:gf:{tok}"),
+        ],
+        [
+            InlineKeyboardButton("🔗 GoFile Entero (>2 GB)", callback_data=f"ovurl:link:{tok}"),
+            InlineKeyboardButton("📁 Guardar en /ls", callback_data=f"ovurl:save:{tok}"),
+        ],
+    ]
+    if is_archive:
+        rows.append(
+            [
+                InlineKeyboardButton("📦 Descomprimir en /ls", callback_data=f"ovurl:extract:{tok}"),
+            ]
+        )
+    rows.append([InlineKeyboardButton("✖ Cancelar", callback_data=f"ovurl:discard:{tok}")])
     return InlineKeyboardMarkup(rows)
 
 

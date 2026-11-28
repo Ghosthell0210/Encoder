@@ -17,13 +17,18 @@ import os
 import re
 import shutil
 import tarfile
+import time
 import zipfile
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from core.ffmpeg_engine import JobCancelledError
 from core.ffmpeg_bootstrap import ensure_7zz
+
+ExtractProgressCb = Callable[[int, int], Awaitable[None]]
+_SyncProgressCb = Callable[[int, int], None]
 
 logger = logging.getLogger(__name__)
 
@@ -102,10 +107,105 @@ def strip_archive_suffix(filename: str) -> str:
     for multi in MULTI_TAR_SUFFIXES:
         if low.endswith(multi):
             return filename[: -len(multi)] or "extraido"
+    m_7z_split = re.match(r"^(.+)\.7z\.\d{3}$", filename, flags=re.IGNORECASE)
+    if m_7z_split:
+        return m_7z_split.group(1) or "extraido"
     stem = Path(filename).stem
     # Manejar .part1.rar / .part01.rar
     stem_clean = re.sub(r"\.part\d+$", "", stem, flags=re.IGNORECASE)
     return stem_clean or stem or "extraido"
+
+
+_PART_RAR_RE = re.compile(r"^(?P<base>.+)\.part(?P<num>\d+)\.rar$", re.IGNORECASE)
+_PART_7Z_RE = re.compile(r"^(?P<base>.+\.7z)\.(?P<num>\d{3})$", re.IGNORECASE)
+_OLD_RAR_PART_RE = re.compile(r"^(?P<base>.+)\.r(?P<num>\d{2})$", re.IGNORECASE)
+
+
+def _check_multipart_source(archive_path: Path) -> str | None:
+    """Detecta si se intentó extraer una parte secundaria (.part2.rar, .7z.002, .r00)."""
+    name = archive_path.name
+    m_rar = _PART_RAR_RE.match(name)
+    if m_rar and int(m_rar.group("num")) > 1:
+        first_num = "1".zfill(len(m_rar.group("num")))
+        first_name = f"{m_rar.group('base')}.part{first_num}.rar"
+        return (
+            f"'{name}' es una parte secundaria de un archivo multiparte. "
+            f"Debes descomprimir la primera parte ('{first_name}') teniendo todas las partes en /ls."
+        )
+    m_7z = _PART_7Z_RE.match(name)
+    if m_7z and int(m_7z.group("num")) > 1:
+        first_name = f"{m_7z.group('base')}.001"
+        return (
+            f"'{name}' es una parte secundaria (.7z multiparte). "
+            f"Debes descomprimir la primera parte ('{first_name}') teniendo todas las partes en /ls."
+        )
+    m_old = _OLD_RAR_PART_RE.match(name)
+    if m_old:
+        first_name = f"{m_old.group('base')}.rar"
+        return (
+            f"'{name}' es un volumen secundario RAR. "
+            f"Debes descomprimir el archivo principal ('{first_name}') con todas las partes en /ls."
+        )
+    return None
+
+
+def _expected_next_volume(archive_path: Path) -> str | None:
+    name = archive_path.name
+    m_rar = _PART_RAR_RE.match(name)
+    if m_rar:
+        nxt = str(int(m_rar.group("num")) + 1).zfill(len(m_rar.group("num")))
+        return f"{m_rar.group('base')}.part{nxt}.rar"
+    m_7z = _PART_7Z_RE.match(name)
+    if m_7z:
+        nxt = str(int(m_7z.group("num")) + 1).zfill(len(m_7z.group("num")))
+        return f"{m_7z.group('base')}.{nxt}"
+    if archive_path.suffix.lower() == ".rar":
+        return f"{archive_path.stem}.r00"
+    return None
+
+
+def _translate_archive_error(
+    combined_out: str,
+    archive_path: Path,
+    tool_name: str,
+    returncode: int | None,
+) -> str:
+    low = combined_out.lower()
+    next_vol = _expected_next_volume(archive_path)
+    has_missing_next = bool(next_vol and not (archive_path.parent / next_vol).exists())
+
+    volume_markers = (
+        "missing volume",
+        "next volume",
+        "cannot find volume",
+        "can not find volume",
+        "insert a disk",
+        "unexpected end of",
+        "cannot open the file",
+        "cannot open file",
+        "no such file",
+    )
+    if any(marker in low for marker in volume_markers):
+        if has_missing_next and next_vol:
+            return (
+                f"Falta una parte del archivo multiparte (no se encontró '{next_vol}'). "
+                "Descarga todas las partes en /ls antes de extraer."
+            )
+        m_part = re.search(r"([^\s'\"/\\]+\.(?:part\d+\.rar|7z\.\d{3}|r\d{2}|rar|zip|7z))", combined_out, re.IGNORECASE)
+        missing_ref = m_part.group(1) if m_part else (next_vol or archive_path.name)
+        if "volume" in low or "part" in missing_ref.lower() or has_missing_next:
+            return (
+                f"Falta una parte del archivo multiparte o está incompleta ('{missing_ref}'). "
+                "Asegúrate de tener todas las partes en /ls."
+            )
+        return (
+            f"Archivo incompleto o truncado ('{archive_path.name}'): "
+            "verifica que la descarga haya terminado completamente."
+        )
+
+    lines = [ln.strip() for ln in combined_out.strip().splitlines() if ln.strip()]
+    err_line = lines[-1] if lines else f"código {returncode}"
+    return f"Error al descomprimir con {tool_name}: {err_line[:180]}"
 
 
 def sanitize_rel_path(raw: str | None) -> str:
@@ -246,6 +346,7 @@ def _extract_tar_sync(
     archive_path: Path,
     dest_dir: Path,
     max_allowed_bytes: int,
+    sync_progress: _SyncProgressCb | None = None,
 ) -> ArchiveExtractResult:
     dest_root = dest_dir.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
@@ -266,6 +367,7 @@ def _extract_tar_sync(
             safe_members.append(m)
 
         extracted_bytes = 0
+        last_prog = 0.0
         for m in safe_members:
             target = _check_safe_member_target(dest_root, m.name)
             if m.isdir():
@@ -275,9 +377,9 @@ def _extract_tar_sync(
                 src = tf.extractfile(m)
                 if src is None:
                     continue
-                with src, target.open("wb") as out:
+                with src, target.open("wb", buffering=1024 * 1024) as out:
                     while True:
-                        chunk = src.read(512 * 1024)
+                        chunk = src.read(1024 * 1024)
                         if not chunk:
                             break
                         extracted_bytes += len(chunk)
@@ -286,12 +388,20 @@ def _extract_tar_sync(
                                 "La descompresión excedió el espacio libre seguro del servidor."
                             )
                         out.write(chunk)
+                        if sync_progress:
+                            now = time.monotonic()
+                            if now - last_prog >= 0.7:
+                                last_prog = now
+                                sync_progress(extracted_bytes, total_declared)
 
     files = _collect_extracted_files(dest_root)
+    total_bytes = sum(f.stat().st_size for f in files)
+    if sync_progress:
+        sync_progress(total_bytes, total_declared or total_bytes)
     return ArchiveExtractResult(
         dest_dir=dest_root,
         extracted_files=files,
-        total_bytes=sum(f.stat().st_size for f in files),
+        total_bytes=total_bytes,
     )
 
 
@@ -300,6 +410,7 @@ def _extract_zip_sync(
     dest_dir: Path,
     max_allowed_bytes: int,
     password: str | None = None,
+    sync_progress: _SyncProgressCb | None = None,
 ) -> ArchiveExtractResult:
     dest_root = dest_dir.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
@@ -319,6 +430,7 @@ def _extract_zip_sync(
             )
 
         extracted_bytes = 0
+        last_prog = 0.0
         for info in infos:
             target = _check_safe_member_target(dest_root, info.filename)
             if info.is_dir():
@@ -326,9 +438,11 @@ def _extract_zip_sync(
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             try:
-                with zf.open(info, mode="r", pwd=pwd_bytes) as src, target.open("wb") as out:
+                with zf.open(info, mode="r", pwd=pwd_bytes) as src, target.open(
+                    "wb", buffering=1024 * 1024
+                ) as out:
                     while True:
-                        chunk = src.read(512 * 1024)
+                        chunk = src.read(1024 * 1024)
                         if not chunk:
                             break
                         extracted_bytes += len(chunk)
@@ -337,6 +451,11 @@ def _extract_zip_sync(
                                 "La descompresión excedió el espacio libre seguro del servidor."
                             )
                         out.write(chunk)
+                        if sync_progress:
+                            now = time.monotonic()
+                            if now - last_prog >= 0.7:
+                                last_prog = now
+                                sync_progress(extracted_bytes, total_declared)
             except RuntimeError as exc:
                 low = str(exc).lower()
                 if "bad password" in low or "password required" in low:
@@ -350,10 +469,13 @@ def _extract_zip_sync(
                 raise
 
     files = _collect_extracted_files(dest_root)
+    total_bytes = sum(f.stat().st_size for f in files)
+    if sync_progress:
+        sync_progress(total_bytes, total_declared or total_bytes)
     return ArchiveExtractResult(
         dest_dir=dest_root,
         extracted_files=files,
-        total_bytes=sum(f.stat().st_size for f in files),
+        total_bytes=total_bytes,
     )
 
 
@@ -386,9 +508,7 @@ async def _run_7zz_probe(
             if password:
                 raise ArchiveWrongPasswordError("Contraseña incorrecta para este archivo.")
             raise ArchivePasswordRequiredError("Este archivo está protegido con contraseña.")
-        raise RuntimeError(
-            f"No se pudo abrir el archivo comprimido ({(err or out).strip()[:180] or 'archivo dañado'})."
-        )
+        raise RuntimeError(_translate_archive_error(out + "\n" + err, archive_path, "7zz", proc.returncode))
 
     encrypted = "encrypted = +" in combined
     if encrypted and not password:
@@ -400,6 +520,30 @@ async def _run_7zz_probe(
     return (total_size if total_size > 0 else None), encrypted
 
 
+async def _probe_unrar_size(
+    unrar_exe: str,
+    archive_path: Path,
+    password: str | None,
+) -> int | None:
+    """Intenta estimar el tamaño descomprimido usando `unrar lt` sin bloquear extracción."""
+    pwd_arg = f"-p{password}" if password else "-p-"
+    cmd = [unrar_exe, "lt", pwd_arg, "--", str(archive_path)]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+        out = (stdout_b or b"").decode("utf-8", errors="replace")
+        total = 0
+        for m in re.finditer(r"^\s*Size:\s*(\d+)", out, flags=re.MULTILINE | re.IGNORECASE):
+            total += int(m.group(1))
+        return total if total > 0 else None
+    except Exception:
+        return None
+
+
 async def _extract_with_7zz(
     sevenzip_exe: str,
     archive_path: Path,
@@ -407,6 +551,7 @@ async def _extract_with_7zz(
     max_allowed_bytes: int,
     password: str | None = None,
     cancel_event: asyncio.Event | None = None,
+    on_progress: ExtractProgressCb | None = None,
 ) -> ArchiveExtractResult:
     est_bytes, _ = await _run_7zz_probe(sevenzip_exe, archive_path, password)
     if est_bytes is not None and est_bytes > max_allowed_bytes:
@@ -424,6 +569,7 @@ async def _extract_with_7zz(
         stderr=asyncio.subprocess.PIPE,
     )
 
+    last_prog = 0.0
     try:
         while proc.returncode is None:
             if cancel_event and cancel_event.is_set():
@@ -435,6 +581,12 @@ async def _extract_with_7zz(
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
                 raise RuntimeError("La descompresión excedió el espacio libre seguro del servidor.")
+            if on_progress:
+                now = time.monotonic()
+                if now - last_prog >= 0.7:
+                    last_prog = now
+                    with contextlib.suppress(Exception):
+                        await on_progress(current_bytes, est_bytes or 0)
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(proc.wait(), timeout=0.6)
 
@@ -450,8 +602,7 @@ async def _extract_with_7zz(
                 raise ArchiveWrongPasswordError("Contraseña incorrecta para este archivo.")
             raise ArchivePasswordRequiredError("Este archivo está protegido con contraseña.")
         if proc.returncode != 0:
-            err_line = combined.strip().splitlines()[-1] if combined.strip() else f"código {proc.returncode}"
-            raise RuntimeError(f"Error al descomprimir con 7zz: {err_line[:180]}")
+            raise RuntimeError(_translate_archive_error(combined, archive_path, "7zz", proc.returncode))
 
         files = _collect_extracted_files(dest_root)
         # Limpiar cualquier posible symlink creado por archivos malformados
@@ -466,10 +617,15 @@ async def _extract_with_7zz(
             except ValueError:
                 f.unlink(missing_ok=True)
 
+        total_bytes = sum(f.stat().st_size for f in safe_files)
+        if on_progress:
+            with contextlib.suppress(Exception):
+                await on_progress(total_bytes, est_bytes or total_bytes)
+
         return ArchiveExtractResult(
             dest_dir=dest_root,
             extracted_files=safe_files,
-            total_bytes=sum(f.stat().st_size for f in safe_files),
+            total_bytes=total_bytes,
         )
     except Exception:
         shutil.rmtree(dest_root, ignore_errors=True)
@@ -483,7 +639,14 @@ async def _extract_with_unrar(
     max_allowed_bytes: int,
     password: str | None = None,
     cancel_event: asyncio.Event | None = None,
+    on_progress: ExtractProgressCb | None = None,
 ) -> ArchiveExtractResult:
+    est_bytes = await _probe_unrar_size(unrar_exe, archive_path, password)
+    if est_bytes is not None and est_bytes > max_allowed_bytes:
+        raise RuntimeError(
+            f"El contenido descomprimido ({est_bytes / (1024**3):.2f} GiB) excede el disco libre seguro."
+        )
+
     dest_root = dest_dir.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
     pwd_arg = f"-p{password}" if password else "-p-"
@@ -494,6 +657,7 @@ async def _extract_with_unrar(
         stderr=asyncio.subprocess.PIPE,
     )
 
+    last_prog = 0.0
     try:
         while proc.returncode is None:
             if cancel_event and cancel_event.is_set():
@@ -505,6 +669,12 @@ async def _extract_with_unrar(
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
                 raise RuntimeError("La descompresión excedió el espacio libre seguro del servidor.")
+            if on_progress:
+                now = time.monotonic()
+                if now - last_prog >= 0.7:
+                    last_prog = now
+                    with contextlib.suppress(Exception):
+                        await on_progress(current_bytes, est_bytes or 0)
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(proc.wait(), timeout=0.6)
 
@@ -515,13 +685,12 @@ async def _extract_with_unrar(
             if password:
                 raise ArchiveWrongPasswordError("Contraseña incorrecta para este archivo RAR.")
             raise ArchivePasswordRequiredError("Este archivo RAR está protegido con contraseña.")
-        if "enter password" in low or "password is incorrect" in low or "encrypted" in low and proc.returncode != 0:
+        if "enter password" in low or "password is incorrect" in low or ("encrypted" in low and proc.returncode != 0):
             if password:
                 raise ArchiveWrongPasswordError("Contraseña incorrecta para este archivo RAR.")
             raise ArchivePasswordRequiredError("Este archivo RAR está protegido con contraseña.")
         if proc.returncode != 0:
-            err_line = combined.strip().splitlines()[-1] if combined.strip() else f"código {proc.returncode}"
-            raise RuntimeError(f"Error al descomprimir con unrar: {err_line[:180]}")
+            raise RuntimeError(_translate_archive_error(combined, archive_path, "unrar", proc.returncode))
 
         files = _collect_extracted_files(dest_root)
         safe_files: list[Path] = []
@@ -535,14 +704,38 @@ async def _extract_with_unrar(
             except ValueError:
                 f.unlink(missing_ok=True)
 
+        total_bytes = sum(f.stat().st_size for f in safe_files)
+        if on_progress:
+            with contextlib.suppress(Exception):
+                await on_progress(total_bytes, est_bytes or total_bytes)
+
         return ArchiveExtractResult(
             dest_dir=dest_root,
             extracted_files=safe_files,
-            total_bytes=sum(f.stat().st_size for f in safe_files),
+            total_bytes=total_bytes,
         )
     except Exception:
         shutil.rmtree(dest_root, ignore_errors=True)
         raise
+
+
+def _make_sync_progress_bridge(
+    on_progress: ExtractProgressCb | None,
+) -> _SyncProgressCb | None:
+    if on_progress is None:
+        return None
+    loop = asyncio.get_running_loop()
+
+    def _consume(fut: asyncio.Future[Any]) -> None:
+        with contextlib.suppress(Exception):
+            fut.exception()
+
+    def _bridge(done_b: int, total_b: int) -> None:
+        with contextlib.suppress(Exception):
+            fut = asyncio.run_coroutine_threadsafe(on_progress(done_b, total_b), loop)
+            fut.add_done_callback(_consume)
+
+    return _bridge
 
 
 async def extract_archive(
@@ -552,17 +745,25 @@ async def extract_archive(
     bin_dir: Path,
     password: str | None = None,
     cancel_event: asyncio.Event | None = None,
+    on_progress: ExtractProgressCb | None = None,
 ) -> ArchiveExtractResult:
     """Descomprime un archivo (.zip, .rar, .7z, .tar.*) de forma segura y sin root."""
     if not archive_path.is_file():
         raise FileNotFoundError(f"No se encontró el archivo: {archive_path.name}")
 
+    multipart_err = _check_multipart_source(archive_path)
+    if multipart_err:
+        raise RuntimeError(multipart_err)
+
     max_allowed = max(50 * 1024 * 1024, int(max_free_bytes * 0.85))
     suffix = archive_path.suffix.lower()
+    sync_cb = _make_sync_progress_bridge(on_progress)
 
     if _is_tar_archive(archive_path):
         try:
-            return await asyncio.to_thread(_extract_tar_sync, archive_path, dest_dir, max_allowed)
+            return await asyncio.to_thread(
+                _extract_tar_sync, archive_path, dest_dir, max_allowed, sync_cb
+            )
         except Exception:
             shutil.rmtree(dest_dir, ignore_errors=True)
             raise
@@ -570,7 +771,7 @@ async def extract_archive(
     if suffix == ".zip":
         try:
             return await asyncio.to_thread(
-                _extract_zip_sync, archive_path, dest_dir, max_allowed, password
+                _extract_zip_sync, archive_path, dest_dir, max_allowed, password, sync_cb
             )
         except NotImplementedError:
             # ZIP con AES-256 o método moderno que zipfile stdlib no soporta -> usar 7zz/7z
@@ -593,6 +794,7 @@ async def extract_archive(
             max_allowed_bytes=max_allowed,
             password=password,
             cancel_event=cancel_event,
+            on_progress=on_progress,
         )
 
     if not sevenzip_exe:
@@ -604,6 +806,7 @@ async def extract_archive(
                 max_allowed_bytes=max_allowed,
                 password=password,
                 cancel_event=cancel_event,
+                on_progress=on_progress,
             )
         raise RuntimeError(
             "No está disponible el extractor `7zz`/`7z` ni `unrar` para archivos .rar / .7z en este sistema."
@@ -617,6 +820,7 @@ async def extract_archive(
             max_allowed_bytes=max_allowed,
             password=password,
             cancel_event=cancel_event,
+            on_progress=on_progress,
         )
     except (ArchivePasswordRequiredError, ArchiveWrongPasswordError, JobCancelledError):
         raise
@@ -630,5 +834,6 @@ async def extract_archive(
                 max_allowed_bytes=max_allowed,
                 password=password,
                 cancel_event=cancel_event,
+                on_progress=on_progress,
             )
         raise
