@@ -55,6 +55,7 @@ async def _sync_requirements(repo_root: Path) -> bool:
         return True
 
     attempts = [
+        [sys.executable, "-m", "pip", "install", "--upgrade", "--quiet", "--prefix", ".local", "-r", str(req_file)],
         [sys.executable, "-m", "pip", "install", "--upgrade", "--quiet", "-r", str(req_file)],
         [
             sys.executable,
@@ -110,6 +111,9 @@ async def pull_from_github(repo_root: Path) -> tuple[bool, str, bool]:
     branch = os.getenv("BRANCH", "").strip() or "main"
     username = os.getenv("USERNAME", "").strip()
     token = os.getenv("ACCESS_TOKEN", "").strip()
+
+    if not (repo_root / ".git").exists() and (repo_root.parent / ".git").exists():
+        repo_root = repo_root.parent
 
     git_dir = repo_root / ".git"
 

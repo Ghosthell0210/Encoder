@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import json
 import logging
 import os
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -30,14 +32,17 @@ _CURL_CFFI_LOCK = threading.Lock()
 _7ZZ_LOCK = threading.Lock()
 _LIBTORRENT_LOCK = threading.Lock()
 
+SEVENZIP_GITHUB_LATEST_API = "https://api.github.com/repos/ip7z/7zip/releases/latest"
+SEVENZIP_DOWNLOAD_PAGE = "https://www.7-zip.org/download.html"
+
 SEVENZIP_URLS: dict[str, list[str]] = {
     "x86_64": [
-        "https://www.7-zip.org/a/7z2409-linux-x64.tar.xz",
-        "https://www.7-zip.org/a/7z2408-linux-x64.tar.xz",
+        "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-x64.tar.xz",
+        "https://www.7-zip.org/a/7z2301-linux-x64.tar.xz",
     ],
     "aarch64": [
-        "https://www.7-zip.org/a/7z2409-linux-arm64.tar.xz",
-        "https://www.7-zip.org/a/7z2408-linux-arm64.tar.xz",
+        "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-linux-arm64.tar.xz",
+        "https://www.7-zip.org/a/7z2301-linux-arm64.tar.xz",
     ],
 }
 
@@ -203,6 +208,7 @@ def ensure_ytdlp(bin_dir: Path | None = None) -> list[str] | None:
         logger.info("yt-dlp no encontrado; instalando automáticamente...")
         pip_attempts = [
             [sys.executable, "-m", "pip", "install", "--quiet", "--upgrade", "yt-dlp"],
+            [sys.executable, "-m", "pip", "install", "--quiet", "--upgrade", "--prefix", ".local", "yt-dlp"],
             [
                 sys.executable,
                 "-m",
@@ -271,6 +277,7 @@ def ensure_curl_cffi() -> bool:
         logger.info("curl-cffi no encontrado; instalando automáticamente para bypass TLS...")
         pip_attempts = [
             [sys.executable, "-m", "pip", "install", "--quiet", "--upgrade", "curl-cffi"],
+            [sys.executable, "-m", "pip", "install", "--quiet", "--upgrade", "--prefix", ".local", "curl-cffi"],
             [
                 sys.executable,
                 "-m",
@@ -318,6 +325,56 @@ def _detect_7zz(bin_dir: Path) -> str | None:
     return None
 
 
+def _discover_7zz_urls(arch: str) -> list[str]:
+    """Descubre URLs vigentes de 7-Zip Linux (GitHub latest + 7-zip.org + respaldos verificados)."""
+    suffix = "linux-x64.tar.xz" if arch == "x86_64" else "linux-arm64.tar.xz"
+    candidates: list[str] = []
+
+    # 1. API oficial de GitHub ip7z/7zip (mantiene todas las versiones y la última estable)
+    try:
+        req = urllib.request.Request(
+            SEVENZIP_GITHUB_LATEST_API,
+            headers={
+                "User-Agent": "HydroCompress-Bot/1.0",
+                "Accept": "application/vnd.github+json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        for asset in data.get("assets", []):
+            name = str(asset.get("name") or "")
+            dl_url = str(asset.get("browser_download_url") or "")
+            if name.endswith(suffix) and dl_url.startswith("https://"):
+                candidates.append(dl_url)
+    except Exception as exc:
+        logger.debug("No se pudo consultar GitHub releases de 7-Zip: %s", exc)
+
+    # 2. Página oficial 7-zip.org/download.html
+    try:
+        req = urllib.request.Request(
+            SEVENZIP_DOWNLOAD_PAGE,
+            headers={"User-Agent": "HydroCompress-Bot/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            html = resp.read(200_000).decode("utf-8", errors="ignore")
+        for rel in re.findall(rf'a/7z[^"\']*{re.escape(suffix)}', html):
+            candidates.append(f"https://www.7-zip.org/{rel.lstrip('/')}")
+    except Exception as exc:
+        logger.debug("No se pudo consultar 7-zip.org/download.html: %s", exc)
+
+    # 3. Respaldos estáticos verificados
+    candidates.extend(SEVENZIP_URLS.get(arch, ()))
+
+    # Deduplicar manteniendo prioridad
+    unique: list[str] = []
+    seen: set[str] = set()
+    for url in candidates:
+        if url not in seen:
+            seen.add(url)
+            unique.append(url)
+    return unique
+
+
 def ensure_7zz(bin_dir: Path | None = None) -> str | None:
     """Garantiza 7zz estático en ./bin sin requerir root (soporta RAR4/RAR5, 7z, ZIP, TAR)."""
     target_bin = bin_dir or Path("bin")
@@ -342,7 +399,7 @@ def ensure_7zz(bin_dir: Path | None = None) -> str | None:
         archive_path = target_bin / "7zz_static.tar.xz"
         final_bin = target_bin / "7zz"
 
-        for url in SEVENZIP_URLS.get(arch, ()):
+        for url in _discover_7zz_urls(arch):
             try:
                 logger.info("Descargando 7-Zip estático (RAR/7z) desde: %s", url)
                 req = urllib.request.Request(url, headers={"User-Agent": "HydroCompress-Bot/1.0"})
@@ -396,6 +453,7 @@ def ensure_libtorrent() -> bool:
         logger.info("libtorrent no encontrado; instalando automáticamente para magnet/torrent...")
         pip_attempts = [
             [sys.executable, "-m", "pip", "install", "--quiet", "--upgrade", "libtorrent"],
+            [sys.executable, "-m", "pip", "install", "--quiet", "--upgrade", "--prefix", ".local", "libtorrent"],
             [
                 sys.executable,
                 "-m",

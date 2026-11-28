@@ -24,7 +24,7 @@ from hydrogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefa
 from config import BotConfig
 from core.console_commands import console_command_loop
 from core.database import Database
-from core.ffmpeg_bootstrap import ensure_curl_cffi, ensure_ffmpeg, ensure_ytdlp, has_libtorrent
+from core.ffmpeg_bootstrap import ensure_7zz, ensure_curl_cffi, ensure_ffmpeg, ensure_ytdlp, has_libtorrent
 from core.ffmpeg_engine import is_encoder_available
 from core.job_log_capture import install_job_log_handler
 from core.logger_setup import setup_logging
@@ -101,10 +101,18 @@ def _check_tgcrypto() -> None:
 
         logger.info("TgCrypto C-extension activa: transferencias MTProto a máxima velocidad.")
     except ImportError:
-        logger.warning(
-            "TgCrypto no está instalado. Las subidas/descargas de 2 GB serán más lentas. "
-            "Instálalo con: pip install tgcrypto"
-        )
+        if sys.version_info >= (3, 12):
+            logger.info(
+                "TgCrypto no trae rueda precompilada para Python %d.%d; usando cifrado MTProto puro Python "
+                "(si quieres máxima velocidad C, selecciona imagen Python 3.11 en Startup).",
+                sys.version_info.major,
+                sys.version_info.minor,
+            )
+        else:
+            logger.warning(
+                "TgCrypto no está instalado. Las subidas/descargas de 2 GB serán más lentas. "
+                "Instálalo con: pip install tgcrypto"
+            )
 
 
 def _clean_startup_temps(config: BotConfig) -> None:
@@ -126,6 +134,8 @@ async def main() -> None:
     logger.info("Soporte yt-dlp (YouTube/TikTok/redes): %s", "DISPONIBLE" if ytdlp_cmd else "NO disponible")
     curl_ok = await asyncio.to_thread(ensure_curl_cffi)
     logger.info("Soporte curl-cffi (anti-Cloudflare): %s", "DISPONIBLE" if curl_ok else "NO disponible")
+    sevenzip_exe = await asyncio.to_thread(ensure_7zz, config.bin_dir)
+    logger.info("Soporte 7zz (RAR4/RAR5/7z): %s", sevenzip_exe if sevenzip_exe else "NO disponible")
     logger.info(
         "Soporte Magnet/Torrent (libtorrent): %s",
         "DISPONIBLE" if has_libtorrent() else "se instalará bajo demanda",

@@ -6,6 +6,7 @@ import loginAccountPy from '../../telegram-bot/login_account.py?raw';
 import requirementsTxt from '../../telegram-bot/requirements.txt?raw';
 import envExample from '../../telegram-bot/.env.example?raw';
 import dockerfile from '../../telegram-bot/Dockerfile?raw';
+import installDepsSh from '../../telegram-bot/install_deps.sh?raw';
 import startSh from '../../telegram-bot/start.sh?raw';
 import readmeMd from '../../telegram-bot/README.md?raw';
 
@@ -126,6 +127,12 @@ export const BOT_FILES: BotFileItem[] = [
     'Raíz',
     'Script de arranque automático para Pelican / Pterodactyl',
     startSh,
+  ),
+  makeFile(
+    'install_deps.sh',
+    'Raíz',
+    'Instalador completo de dependencias (p7zip-full, unrar, ffmpeg, Python y fallback rootless 7zz)',
+    installDepsSh,
   ),
   makeFile(
     'Dockerfile',
@@ -313,7 +320,7 @@ export async function downloadBotZip(envForm: EnvFormState): Promise<void> {
   const zip = new JSZip();
   for (const file of BOT_FILES) {
     zip.file(file.path, file.content, {
-      unixPermissions: file.path === 'start.sh' ? '755' : '644',
+      unixPermissions: file.path === 'start.sh' || file.path === 'install_deps.sh' ? '755' : '644',
     });
   }
   if (envForm.includeEnvInZip) {

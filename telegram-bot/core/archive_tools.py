@@ -476,6 +476,75 @@ async def _extract_with_7zz(
         raise
 
 
+async def _extract_with_unrar(
+    unrar_exe: str,
+    archive_path: Path,
+    dest_dir: Path,
+    max_allowed_bytes: int,
+    password: str | None = None,
+    cancel_event: asyncio.Event | None = None,
+) -> ArchiveExtractResult:
+    dest_root = dest_dir.resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    pwd_arg = f"-p{password}" if password else "-p-"
+    cmd = [unrar_exe, "x", "-o+", "-y", pwd_arg, "--", str(archive_path), f"{dest_root}/"]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    try:
+        while proc.returncode is None:
+            if cancel_event and cancel_event.is_set():
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                raise JobCancelledError("Descompresión cancelada.")
+            current_bytes = _fast_tree_bytes(dest_root)
+            if current_bytes > max_allowed_bytes:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                raise RuntimeError("La descompresión excedió el espacio libre seguro del servidor.")
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=0.6)
+
+        stdout_b, stderr_b = await proc.communicate()
+        combined = ((stdout_b or b"") + b"\n" + (stderr_b or b"")).decode("utf-8", errors="replace")
+        low = combined.lower()
+        if "incorrect password" in low or "wrong password" in low:
+            if password:
+                raise ArchiveWrongPasswordError("Contraseña incorrecta para este archivo RAR.")
+            raise ArchivePasswordRequiredError("Este archivo RAR está protegido con contraseña.")
+        if "enter password" in low or "password is incorrect" in low or "encrypted" in low and proc.returncode != 0:
+            if password:
+                raise ArchiveWrongPasswordError("Contraseña incorrecta para este archivo RAR.")
+            raise ArchivePasswordRequiredError("Este archivo RAR está protegido con contraseña.")
+        if proc.returncode != 0:
+            err_line = combined.strip().splitlines()[-1] if combined.strip() else f"código {proc.returncode}"
+            raise RuntimeError(f"Error al descomprimir con unrar: {err_line[:180]}")
+
+        files = _collect_extracted_files(dest_root)
+        safe_files: list[Path] = []
+        for f in files:
+            if f.is_symlink():
+                f.unlink(missing_ok=True)
+                continue
+            try:
+                f.resolve().relative_to(dest_root)
+                safe_files.append(f)
+            except ValueError:
+                f.unlink(missing_ok=True)
+
+        return ArchiveExtractResult(
+            dest_dir=dest_root,
+            extracted_files=safe_files,
+            total_bytes=sum(f.stat().st_size for f in safe_files),
+        )
+    except Exception:
+        shutil.rmtree(dest_root, ignore_errors=True)
+        raise
+
+
 async def extract_archive(
     archive_path: Path,
     dest_dir: Path,
@@ -504,22 +573,62 @@ async def extract_archive(
                 _extract_zip_sync, archive_path, dest_dir, max_allowed, password
             )
         except NotImplementedError:
-            # ZIP con AES-256 o método moderno que zipfile stdlib no soporta -> usar 7zz
+            # ZIP con AES-256 o método moderno que zipfile stdlib no soporta -> usar 7zz/7z
             shutil.rmtree(dest_dir, ignore_errors=True)
         except Exception:
             shutil.rmtree(dest_dir, ignore_errors=True)
             raise
 
+    unrar_exe = shutil.which("unrar")
     sevenzip_exe = await asyncio.to_thread(ensure_7zz, bin_dir)
-    if not sevenzip_exe:
-        raise RuntimeError(
-            "No está disponible el extractor `7zz` para archivos .rar / .7z en este sistema."
+
+    # Si es .rar y solo hay `7z` de p7zip-full (no `7zz`), preferir `unrar` nativo si existe
+    if suffix == ".rar" and unrar_exe and (
+        not sevenzip_exe or Path(sevenzip_exe).name == "7z"
+    ):
+        return await _extract_with_unrar(
+            unrar_exe=unrar_exe,
+            archive_path=archive_path,
+            dest_dir=dest_dir,
+            max_allowed_bytes=max_allowed,
+            password=password,
+            cancel_event=cancel_event,
         )
-    return await _extract_with_7zz(
-        sevenzip_exe=sevenzip_exe,
-        archive_path=archive_path,
-        dest_dir=dest_dir,
-        max_allowed_bytes=max_allowed,
-        password=password,
-        cancel_event=cancel_event,
-    )
+
+    if not sevenzip_exe:
+        if suffix == ".rar" and unrar_exe:
+            return await _extract_with_unrar(
+                unrar_exe=unrar_exe,
+                archive_path=archive_path,
+                dest_dir=dest_dir,
+                max_allowed_bytes=max_allowed,
+                password=password,
+                cancel_event=cancel_event,
+            )
+        raise RuntimeError(
+            "No está disponible el extractor `7zz`/`7z` ni `unrar` para archivos .rar / .7z en este sistema."
+        )
+
+    try:
+        return await _extract_with_7zz(
+            sevenzip_exe=sevenzip_exe,
+            archive_path=archive_path,
+            dest_dir=dest_dir,
+            max_allowed_bytes=max_allowed,
+            password=password,
+            cancel_event=cancel_event,
+        )
+    except (ArchivePasswordRequiredError, ArchiveWrongPasswordError, JobCancelledError):
+        raise
+    except Exception:
+        if suffix == ".rar" and unrar_exe:
+            shutil.rmtree(dest_dir, ignore_errors=True)
+            return await _extract_with_unrar(
+                unrar_exe=unrar_exe,
+                archive_path=archive_path,
+                dest_dir=dest_dir,
+                max_allowed_bytes=max_allowed,
+                password=password,
+                cancel_event=cancel_event,
+            )
+        raise
