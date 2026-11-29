@@ -86,6 +86,7 @@ from core.web_sniffer import (
     fetch_season_chapters,
     fetch_web_page_context,
     is_playwright_available,
+    looks_like_episode_selection_text,
     parse_episode_range,
     sanitize_filename_stem,
     sniff_web_media,
@@ -762,7 +763,8 @@ def register_user_handlers(
                 num_tag = f"T{ch.season} Cap {num_val}" if multi_season else f"Cap {num_val}"
                 lines.append(f"├ `{num_tag}` · `{ch.title[:40]}`{mark}")
             if len(chaps) > 10:
-                lines.append(f"└ *...y {len(chaps) - 10} capítulos más (usa Rango ej. `2-6` o `Todos`)*")
+                lines.append(f"├ *...y {len(chaps) - 10} capítulos más*")
+            lines.append("└ 💡 *Escribe `cap 1,5,26,67`, `2-6` o pulsa un botón abajo.*")
         else:
             lines.append("└ **Capítulos:** `Video único`")
         return "\n".join(lines)
@@ -890,6 +892,40 @@ def register_user_handlers(
             if len(ordered_chapters) > 5 and queued < len(ordered_chapters):
                 await asyncio.sleep(0.06)
         return queued, skipped_dup
+
+    async def _apply_web_chapter_selection(
+        sid: str,
+        wdraft: WebCaptureDraft,
+        raw_expr: str,
+        user_msg: Message,
+    ) -> bool:
+        chosen_chaps = parse_episode_range(raw_expr, wdraft.sniff_result.chapters)
+        if not chosen_chaps:
+            return False
+        web_drafts.pop(sid, None)
+        with contextlib.suppress(Exception):
+            await user_msg.delete()
+        queued, skipped = await _enqueue_web_chapters(wdraft, chosen_chaps, wdraft.message)
+        ordered_nums = sorted(
+            (c.number for c in chosen_chaps if c.number is not None),
+        )
+        if ordered_nums:
+            caps_preview = ", ".join(str(n) for n in ordered_nums[:20])
+            if len(ordered_nums) > 20:
+                caps_preview += f" (+{len(ordered_nums) - 20})"
+        else:
+            caps_preview = raw_expr.strip()[:48]
+        dup_note = f"\n♻️ **Omitidos (ya activos en cola):** `{skipped}`" if skipped else ""
+        with contextlib.suppress(Exception):
+            await wdraft.message.edit_text(
+                f"📚 **Capítulos Seleccionados Encolados**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Capítulos:** `{caps_preview}`\n"
+                f"├ **Encolados:** `{queued}` capítulos\n"
+                f"└ **Modo:** `{'Comprimir' if wdraft.mode_compress else 'Solo Descargar'}`"
+                f"{dup_note}"
+            )
+        return True
 
     async def _handle_url_request(
         message: Message,
@@ -2334,26 +2370,12 @@ def register_user_handlers(
                 if not wdraft:
                     await message.reply_text("⚠️ Esa captura web expiró. Reenvía el enlace.")
                     return
-                chosen_chaps = parse_episode_range(text, wdraft.sniff_result.chapters)
-                if not chosen_chaps:
+                if not await _apply_web_chapter_selection(sid, wdraft, text, message):
                     awaiting_input[user_id] = (sid, "web_range")
                     await message.reply_text(
-                        "❌ Rango inválido. Escribe por ejemplo `2-6`, `1,3,5`, `3` o `todos` *(o `cancelar`)*."
+                        "❌ Selección inválida. Escribe por ejemplo `cap 1,5,26,67`, `2-6`, `1,3,5` o `todos` *(o `cancelar`)*."
                     )
                     return
-                web_drafts.pop(sid, None)
-                with contextlib.suppress(Exception):
-                    await message.delete()
-                queued, skipped = await _enqueue_web_chapters(wdraft, chosen_chaps, wdraft.message)
-                dup_note = f"\n♻️ **Omitidos (ya activos en cola):** `{skipped}`" if skipped else ""
-                with contextlib.suppress(Exception):
-                    await wdraft.message.edit_text(
-                        f"📚 **Rango de Capítulos Encolado**\n"
-                        f"`{DIVIDER}`\n"
-                        f"├ **Encolados:** `{queued}` capítulos (`{text}`)\n"
-                        f"└ **Modo:** `{'Comprimir' if wdraft.mode_compress else 'Solo Descargar'}`"
-                        f"{dup_note}"
-                    )
                 return
 
             if mode == "arc_pw":
@@ -2509,6 +2531,45 @@ def register_user_handlers(
                 url_text=text,
                 force_leech=False,
             )
+            return
+
+        # 3. Selección directa de capítulos sobre una lista/temporada activa (ej: "cap 1,5,26,67")
+        reply_to = getattr(message, "reply_to_message", None)
+        reply_msg_id = getattr(reply_to, "id", None) if reply_to else None
+        candidate_draft: tuple[str, WebCaptureDraft] | None = None
+        if reply_msg_id is not None:
+            for d_tok, d_obj in web_drafts.items():
+                if (
+                    d_obj.user_id == user_id
+                    and d_obj.chat_id == message.chat.id
+                    and len(d_obj.sniff_result.chapters) > 1
+                    and getattr(d_obj.message, "id", None) == reply_msg_id
+                ):
+                    candidate_draft = (d_tok, d_obj)
+                    break
+        if candidate_draft is None and looks_like_episode_selection_text(text):
+            active_user_drafts = [
+                (d_tok, d_obj)
+                for d_tok, d_obj in web_drafts.items()
+                if (
+                    d_obj.user_id == user_id
+                    and d_obj.chat_id == message.chat.id
+                    and len(d_obj.sniff_result.chapters) > 1
+                )
+            ]
+            if active_user_drafts:
+                candidate_draft = max(active_user_drafts, key=lambda pair: pair[1].created_at)
+
+        if candidate_draft is not None:
+            d_tok, d_obj = candidate_draft
+            if not await _check_access(message):
+                return
+            applied = await _apply_web_chapter_selection(d_tok, d_obj, text, message)
+            if not applied and looks_like_episode_selection_text(text):
+                await message.reply_text(
+                    f"⚠️ Ninguno de esos capítulos coincide con los `{len(d_obj.sniff_result.chapters)}` detectados.\n"
+                    "Ejemplo válido: `cap 1,5,26,67`, `2-6` o `todos`."
+                )
 
     async def _refresh_session_message(session: DraftSession, view: str = "main") -> None:
         if view in {"main", "dl_menu"}:
@@ -4242,10 +4303,10 @@ def register_user_handlers(
 
         if action == "range":
             awaiting_input[draft.user_id] = (tok, "web_range")
-            await query.answer("Escribe el rango de capítulos (ej. 2-6)")
+            await query.answer("Escribe los capítulos (ej. cap 1,5,26,67)")
             await draft.message.reply_text(
-                f"🔢 **Elegir Rango de Capítulos (`{len(draft.sniff_result.chapters)}` detectados)**\n"
-                "Escribe por ejemplo `2-6`, `1,3,5` o `todos` *(o `cancelar` para volver)*."
+                f"🔢 **Elegir Capítulos (`{len(draft.sniff_result.chapters)}` detectados)**\n"
+                "Escribe por ejemplo `cap 1,5,26,67`, `1,3,5`, `2-6`, `1-3, 10` o `todos` *(o `cancelar` para volver)*."
             )
             return
 

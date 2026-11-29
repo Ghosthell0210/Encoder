@@ -880,6 +880,76 @@ class TestBatchAndDownloadOptimizations(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Encolados:** `2` capítulos", edited_txt)
             self.assertIn("Omitidos (ya activos en cola):** `1`", edited_txt)
 
+    def test_parse_and_direct_select_natural_cap_list(self) -> None:
+        chapters = [
+            web_sniffer.DetectedChapter(
+                number=n,
+                season=1,
+                title=f"Episodio {n}",
+                url=f"https://old.donghualife.com/episode/serie-ep-{n}",
+            )
+            for n in range(1, 71)
+        ]
+
+        for expr in (
+            "cap 1,5,26,67",
+            "cap1, 5, 26, 67",
+            "caps: 1, 5, 26 y 67",
+            "x1, x5, x26, x67",
+            "capítulos 1, 5, 26, 67",
+        ):
+            chosen = web_sniffer.parse_episode_range(expr, chapters)
+            self.assertEqual([c.number for c in chosen], [1, 5, 26, 67], msg=f"Falló expr={expr!r}")
+            self.assertTrue(web_sniffer.looks_like_episode_selection_text(expr), msg=f"No detectó={expr!r}")
+
+        mixed = web_sniffer.parse_episode_range("cap 1, 5 - 7, 26, 67", chapters)
+        self.assertEqual([c.number for c in mixed], [1, 5, 6, 7, 26, 67])
+        self.assertFalse(web_sniffer.looks_like_episode_selection_text("hola que tal"))
+        self.assertFalse(web_sniffer.looks_like_episode_selection_text("https://old.donghualife.com/episode/x1"))
+
+
+    def test_sanitize_summary_for_owner_vs_other_user(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = BotConfig(
+                api_id=1,
+                api_hash="hash",
+                bot_token="token",
+                owner_id=100,
+                work_dir=Path(tmp) / "work",
+                data_dir=Path(tmp) / "data",
+                bin_dir=Path(tmp) / "bin",
+                links_dir=Path(tmp) / "links",
+                workspace_dir=Path(tmp) / "ws",
+                db_path=Path(tmp) / "data" / "bot.db",
+            )
+            qm = queue_manager.QueueManager(
+                client=MagicMock(),
+                db=MagicMock(),
+                config=cfg,
+                direct_store=MagicMock(),
+                user_session=MagicMock(),
+            )
+            summary = (
+                "✅ **Compresión Completada**\n"
+                "────────────────────\n"
+                "├ **Archivo:** `Alquimia Suprema - S02E19.mp4`\n"
+                "├ **Peso:** `300 MiB` → `200 MiB` (`-33.3%`)\n"
+                "├ **Video:** `1920×1080` · `H264` · `07:12`\n"
+                "├ **Motor Pro:** `Libx264`\n"
+                "├ **Consumo pico:** RAM `329 MiB` · CPU `100%` · Disco `291 MiB`\n"
+                "└ **Tiempo total:** `00:46`"
+            )
+            owner_res = qm._sanitize_summary_for_user(summary, 100)
+            self.assertIn("Consumo pico", owner_res)
+            self.assertIn("Motor Pro", owner_res)
+
+            other_res = qm._sanitize_summary_for_user(summary, 200)
+            self.assertNotIn("Consumo pico", other_res)
+            self.assertNotIn("Motor Pro", other_res)
+            self.assertIn("Archivo", other_res)
+            self.assertIn("Tiempo total", other_res)
+            self.assertTrue(other_res.strip().endswith("└ **Tiempo total:** `00:46`"))
+
 
 if __name__ == "__main__":
     unittest.main()

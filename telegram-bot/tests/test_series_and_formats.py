@@ -161,7 +161,7 @@ class TestSeriesExtractionAndChapters(unittest.TestCase):
         )
         texts = [btn.text for row in kb.inline_keyboard for btn in row]
         self.assertIn("📚 Descargar todos (12 caps)", texts)
-        self.assertIn("🔢 Elegir rango (ej. 2-6)", texts)
+        self.assertIn("🔢 Elegir capítulos (ej. 1,5,26)", texts)
         self.assertNotIn("🎬 Solo este capítulo", texts)
 
 

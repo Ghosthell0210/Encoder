@@ -1323,7 +1323,7 @@ def build_web_capture_keyboard(
                 InlineKeyboardButton("🎬 Solo este capítulo", callback_data=f"webcap:{tok}:one")
             )
         action_row.append(
-            InlineKeyboardButton("🔢 Elegir rango (ej. 2-6)", callback_data=f"webcap:{tok}:range")
+            InlineKeyboardButton("🔢 Elegir capítulos (ej. 1,5,26)", callback_data=f"webcap:{tok}:range")
         )
         rows.append(action_row)
         rows.append(

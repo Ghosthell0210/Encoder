@@ -1003,45 +1003,122 @@ async def fetch_web_page_context(
     )
 
 
+_RANGE_TOKEN_PREFIX_RE = re.compile(
+    r"^(?:cap(?:[íi]tulos?|itulos?|s)?|ep(?:isodios?|isodes?|s)?|chap(?:ters?)?|n[úu]m(?:ero)?|num|no\.?|x|[#:.-])+",
+    re.IGNORECASE,
+)
+_RANGE_FILLER_WORDS = {
+    "cap",
+    "caps",
+    "capitulo",
+    "capítulo",
+    "capitulos",
+    "capítulos",
+    "ep",
+    "eps",
+    "episodio",
+    "episodios",
+    "episode",
+    "episodes",
+    "chap",
+    "chapter",
+    "chapters",
+    "num",
+    "numero",
+    "número",
+    "bajar",
+    "descargar",
+    "solo",
+    "los",
+    "las",
+    "el",
+    "la",
+    "del",
+    "de",
+    "y",
+    "e",
+}
+
+
+def looks_like_episode_selection_text(expr: str) -> bool:
+    """Detecta si un texto directo del usuario intenta elegir capítulos (ej. 'cap 1,5,26,67', 'cap1,5' o '2-6')."""
+    clean = (expr or "").strip().lower()
+    if not clean or len(clean) > 220 or "http://" in clean or "https://" in clean:
+        return False
+    clean = clean.translate(str.maketrans("áéíóú", "aeiou"))
+    if re.match(r"^(?:cap|ep|chap|caps|eps|episodios|capitulos)\b", clean):
+        return True
+    if re.match(r"^(?:cap|ep|chap)\d+", clean):
+        return True
+    if re.fullmatch(r"(?:x?\d+(?:\s*[-–—]\s*x?\d+)?)(?:\s*[,;\s]+\s*x?\d+(?:\s*[-–—]\s*x?\d+)?)+", clean):
+        return True
+    if re.fullmatch(r"x?\d+\s*[-–—]\s*x?\d+", clean):
+        return True
+    if re.fullmatch(r"x?\d+", clean):
+        return True
+    return False
+
+
 def parse_episode_range(expr: str, chapters: list[DetectedChapter]) -> list[DetectedChapter]:
-    """Parsea selección de capítulos: 'all', 'todos', '3', '2-6' o '1,3,5-8'."""
+    """Parsea selección de capítulos: 'all', 'todos', '3', '2-6', '1,3,5-8' o 'cap 1,5,26,67'."""
     if not chapters:
         return []
     clean = (expr or "").strip().lower()
-    if clean in {"all", "todos", "todo", "*"}:
+    if not clean:
+        return []
+    clean = clean.translate(str.maketrans("áéíóú", "aeiou"))
+    if clean in {"all", "todos", "todo", "*"} or re.fullmatch(
+        r"(?:todos|todas)(?:\s+los)?(?:\s+caps?|\s+capitulos?|\s+episodios?)?",
+        clean,
+    ):
         return list(chapters)
 
+    # Normalizar guiones con espacios ('2 - 6' -> '2-6') y conectores ('y', 'e', '&')
+    normalized = re.sub(r"\s*[-–—]\s*", "-", clean)
+    normalized = re.sub(r"\s+(?:y|e|&)\s+", ",", normalized)
+
     by_num: dict[int, DetectedChapter] = {}
+    all_unnumbered = all(ch.number is None for ch in chapters)
     for idx, ch in enumerate(chapters, start=1):
         key = ch.number if ch.number is not None else idx
         by_num.setdefault(key, ch)
 
     selected: list[DetectedChapter] = []
     seen_urls: set[str] = set()
-    for part in re.split(r"[\s,;]+", clean):
+    for raw_part in re.split(r"[\s,;]+", normalized):
+        part = raw_part.strip(" .:;()[]{}")
+        if not part or part in _RANGE_FILLER_WORDS:
+            continue
+        part = _RANGE_TOKEN_PREFIX_RE.sub("", part).strip(" .:")
         if not part:
             continue
-        m_range = re.match(r"^(\d+)-(\d+)$", part)
-        if m_range:
-            a, b = int(m_range.group(1)), int(m_range.group(2))
-            if a > b:
-                a, b = b, a
-            for ch in chapters:
-                num = ch.number
-                if num is not None and a <= num <= b and ch.url not in seen_urls:
-                    selected.append(ch)
-                    seen_urls.add(ch.url)
-            if not selected:
-                for idx in range(max(1, a), min(len(chapters), b) + 1):
-                    ch = chapters[idx - 1]
-                    if ch.url not in seen_urls:
-                        selected.append(ch)
-                        seen_urls.add(ch.url)
-            continue
+        if "-" in part:
+            bounds = part.split("-", 1)
+            left_b = _RANGE_TOKEN_PREFIX_RE.sub("", bounds[0]).strip(" .:")
+            right_b = _RANGE_TOKEN_PREFIX_RE.sub("", bounds[1]).strip(" .:")
+            if left_b.isdigit() and right_b.isdigit():
+                a, b = int(left_b), int(right_b)
+                if a > b:
+                    a, b = b, a
+                matched_range = False
+                for ch in chapters:
+                    num = ch.number
+                    if num is not None and a <= num <= b:
+                        matched_range = True
+                        if ch.url not in seen_urls:
+                            selected.append(ch)
+                            seen_urls.add(ch.url)
+                if not matched_range and all_unnumbered:
+                    for idx in range(max(1, a), min(len(chapters), b) + 1):
+                        ch = chapters[idx - 1]
+                        if ch.url not in seen_urls:
+                            selected.append(ch)
+                            seen_urls.add(ch.url)
+                continue
         if part.isdigit():
             n = int(part)
             ch = by_num.get(n)
-            if ch is None and 1 <= n <= len(chapters):
+            if ch is None and all_unnumbered and 1 <= n <= len(chapters):
                 ch = chapters[n - 1]
             if ch is not None and ch.url not in seen_urls:
                 selected.append(ch)

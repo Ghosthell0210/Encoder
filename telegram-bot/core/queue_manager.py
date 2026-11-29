@@ -1435,15 +1435,19 @@ class QueueManager:
                 with contextlib.suppress(Exception):
                     await job.status_message.delete()
                 dest_line = self._channel_delivery_line(is_ext_ch, target_chat_id, target_title, sent_audio)
-                await self.client.send_message(
-                    job.chat_id,
+                audio_summary = (
                     f"🎵 **Audio Extraído ({fmt.upper()})**\n"
                     f"`{DIVIDER}`\n"
                     f"├ **Archivo:** `{audio_path.name[:68]}`\n"
                     f"├ **Peso:** `{human_bytes(audio_size)}` · **Duración:** `{human_duration(media.duration)}`\n"
                     f"{dest_line}"
                     f"├ **Consumo pico:** RAM `{human_bytes(metrics.peak_ram_bytes)}` · CPU `{metrics.peak_cpu_pct:.0f}%`\n"
-                    f"└ **Tiempo:** `{human_duration(elapsed)}`{fallback_note}",
+                    f"└ **Tiempo:** `{human_duration(elapsed)}`{fallback_note}"
+                )
+                audio_summary = self._sanitize_summary_for_user(audio_summary, job.user_id)
+                await self.client.send_message(
+                    job.chat_id,
+                    audio_summary,
                     disable_web_page_preview=True,
                 )
                 outcome = "Completado con avisos" if collector.has_issues else "Completado"
@@ -2275,8 +2279,7 @@ class QueueManager:
             return
 
         dest_line = self._channel_delivery_line(is_ext_ch, last_raw_chat_id, target_title, last_raw_msg)
-        await self.client.send_message(
-            job.chat_id,
+        split_summary = (
             f"🧩 **Entrega en `{total_parts}` Partes Telegram Completada**\n"
             f"`{DIVIDER}`\n"
             f"├ **Archivo:** `{orig_name[:64]}`\n"
@@ -2286,7 +2289,12 @@ class QueueManager:
             f"{dest_line}"
             f"{usage_line}"
             f"├ **Tiempo total:** `{human_duration(elapsed_total)}`\n"
-            f"└ **Unir y verificar:** `7-Zip` / `WinRAR` o `cat \"{orig_name}\".* > \"{orig_name}\"`{fallback_note}",
+            f"└ **Unir y verificar:** `7-Zip` / `WinRAR` o `cat \"{orig_name}\".* > \"{orig_name}\"`{fallback_note}"
+        )
+        split_summary = self._sanitize_summary_for_user(split_summary, job.user_id)
+        await self.client.send_message(
+            job.chat_id,
+            split_summary,
             disable_web_page_preview=True,
         )
 
@@ -2373,6 +2381,7 @@ class QueueManager:
                 f"{usage_line}"
                 f"└ **Tiempo total:** `{human_duration(elapsed_total)}`"
             )
+            summary_msg = self._sanitize_summary_for_user(summary_msg, job.user_id)
 
         target_peer: int | str = dump_chat_id if dump_chat_id != 0 else "me"
         send_as_doc = job.options.send_as_document or output_path.suffix.lower() == ".mkv"
@@ -2884,6 +2893,34 @@ class QueueManager:
             workers=self.config.fast_transfer_workers,
         )
 
+    def _sanitize_summary_for_user(self, summary: str, user_id: int) -> str:
+        if user_id == self.config.owner_id:
+            return summary
+        lines = summary.splitlines()
+        filtered: list[str] = []
+        for line in lines:
+            low = line.lower()
+            if any(k in low for k in ("consumo pico", "motor pro", "estimado completo", "detalle:")):
+                continue
+            filtered.append(line)
+        if filtered and filtered[-1].startswith("├ "):
+            filtered[-1] = "└ " + filtered[-1][2:]
+        return "\n".join(filtered)
+
+    def _sanitize_summary_for_user(self, summary: str, user_id: int) -> str:
+        if user_id == self.config.owner_id:
+            return summary
+        lines = summary.splitlines()
+        filtered: list[str] = []
+        for line in lines:
+            low = line.lower()
+            if any(k in low for k in ("consumo pico", "motor pro", "estimado completo", "detalle:")):
+                continue
+            filtered.append(line)
+        if filtered and filtered[-1].startswith("├ "):
+            filtered[-1] = "└ " + filtered[-1][2:]
+        return "\n".join(filtered)
+
     async def _prepare_thumbnail(
         self,
         user_id: int,
@@ -2991,6 +3028,7 @@ class QueueManager:
                 f"{usage_line}"
                 f"└ **Tiempo total:** `{human_duration(elapsed_total)}`"
             )
+            summary_msg = self._sanitize_summary_for_user(summary_msg, job.user_id)
 
         send_as_doc = job.options.send_as_document or output_path.suffix.lower() == ".mkv"
         target_chat_id, target_title, is_ext_ch = await self._resolve_delivery_target(job)
