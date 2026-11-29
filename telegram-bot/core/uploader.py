@@ -453,7 +453,8 @@ def _estimate_stream_bytes(fmt: dict, duration: float | None) -> tuple[int | Non
 
     protocol = str(fmt.get("protocol") or "").lower()
     is_hls = ("m3u8" in protocol) or ("hls" in protocol)
-    vcodec = str(fmt.get("vcodec") or "none").lower()
+    raw_vcodec = fmt.get("vcodec")
+    vcodec = str(raw_vcodec).strip().lower() if raw_vcodec is not None else ""
     is_video = vcodec != "none"
 
     vbr = fmt.get("vbr")
@@ -692,8 +693,14 @@ async def probe_url_info(url: str, gofile_token: str = "") -> UrlProbeInfo:
     for f in raw_formats:
         if not isinstance(f, dict):
             continue
-        vcodec = str(f.get("vcodec") or "none").lower()
-        acodec = str(f.get("acodec") or "none").lower()
+        fmt_id = str(f.get("format_id") or "").strip().lower()
+        fmt_note = str(f.get("format_note") or "").strip().lower()
+        if fmt_note == "timeline" or fmt_id.startswith("timeline"):
+            continue
+        raw_vcodec = f.get("vcodec")
+        vcodec = str(raw_vcodec).strip().lower() if raw_vcodec is not None else ""
+        raw_acodec = f.get("acodec")
+        acodec = str(raw_acodec).strip().lower() if raw_acodec is not None else ""
         if vcodec == "none" and acodec != "none":
             a_bytes, a_approx = _estimate_stream_bytes(f, duration)
             a_proto = str(f.get("protocol") or "").lower()
@@ -768,7 +775,12 @@ async def probe_url_info(url: str, gofile_token: str = "") -> UrlProbeInfo:
     for f in raw_formats:
         if not isinstance(f, dict):
             continue
-        vcodec = str(f.get("vcodec") or "none").lower()
+        fmt_id = str(f.get("format_id") or "").strip().lower()
+        fmt_note = str(f.get("format_note") or "").strip().lower()
+        if fmt_note == "timeline" or fmt_id.startswith("timeline"):
+            continue
+        raw_vcodec = f.get("vcodec")
+        vcodec = str(raw_vcodec).strip().lower() if raw_vcodec is not None else ""
         if vcodec == "none":
             continue
         h_raw = f.get("height")
@@ -781,7 +793,8 @@ async def probe_url_info(url: str, gofile_token: str = "") -> UrlProbeInfo:
         fps_val = int(round(float(fps_raw))) if isinstance(fps_raw, (int, float)) and fps_raw > 0 else None
 
         v_bytes, v_approx = _estimate_stream_bytes(f, duration)
-        acodec = str(f.get("acodec") or "none").lower()
+        raw_acodec = f.get("acodec")
+        acodec = str(raw_acodec).strip().lower() if raw_acodec is not None else ""
         has_audio = acodec != "none"
         total_bytes = v_bytes
         is_approx = v_approx
@@ -802,10 +815,10 @@ async def probe_url_info(url: str, gofile_token: str = "") -> UrlProbeInfo:
         score = (
             1 if not is_hls else 0,
             1 if (total_bytes is not None and not is_approx) else 0,
-            1 if ext == "webm" else 0,
-            1 if total_bytes is not None else 0,
             fps_val or 0,
             tbr,
+            1 if total_bytes is not None else 0,
+            1 if ext == "mp4" else 0,
         )
         opt = UrlFormatOption(
             height=h_val,
@@ -1047,6 +1060,8 @@ async def _stream_with_curl_cffi_once(
             if downloaded == 0:
                 dest_path.unlink(missing_ok=True)
                 raise RuntimeError("El enlace devolvió un archivo vacío.")
+            if total > 0 and downloaded < total:
+                raise _RetryableHttpError(f"descarga incompleta: {downloaded} de {total}")
             if on_progress:
                 await on_progress(downloaded, total or downloaded)
             return dest_path
@@ -1111,7 +1126,8 @@ async def _stream_with_aiohttp_once(
                     if cr_total is not None:
                         total = cr_total
             if total == 0:
-                cl_val = int(resp.headers.get("Content-Length") or 0)
+                cl_raw = resp.headers.get("Content-Length")
+                cl_val = int(cl_raw) if cl_raw and cl_raw.isdigit() else 0
                 total = (actual_offset + cl_val) if (is_partial and cl_val > 0) else cl_val
 
             if total > 0 and total > max_allowed_bytes:
@@ -1160,6 +1176,8 @@ async def _stream_with_aiohttp_once(
             if downloaded == 0:
                 dest_path.unlink(missing_ok=True)
                 raise RuntimeError("El enlace devolvió un archivo vacío.")
+            if total > 0 and downloaded < total:
+                raise _RetryableHttpError(f"descarga incompleta: {downloaded} de {total}")
             if on_progress:
                 await on_progress(downloaded, total or downloaded)
             return dest_path, False
@@ -1541,42 +1559,36 @@ def _build_ytdlp_format_expr(
     audio_only_format: Literal["opus", "mp3"] | None,
 ) -> str:
     clean_lang = (audio_lang or "").strip()
+    no_timeline = (
+        "[format_id!^=?timeline][format_id!^=?Timeline]"
+        "[format_note!=?Timeline][format_note!=?timeline]"
+    )
     if audio_only_format is not None:
         if clean_lang:
             base_lang = clean_lang.split("-", 1)[0]
             return (
-                f"ba[language={clean_lang}][ext=webm]/ba[language={clean_lang}]/"
-                f"ba[language^={base_lang}][ext=webm]/ba[language^={base_lang}]/"
-                "ba[ext=webm]/ba/b"
+                f"ba{no_timeline}[language={clean_lang}]/"
+                f"ba{no_timeline}[language^={base_lang}]/"
+                f"ba{no_timeline}/b{no_timeline}"
             )
-        return "ba[ext=webm]/ba/b"
+        return f"ba{no_timeline}/b{no_timeline}"
 
     vh = f"[height<={max_height}]" if (max_height and max_height > 0) else ""
     if clean_lang:
         base_lang = clean_lang.split("-", 1)[0]
         return (
-            f"bv*{vh}[ext=webm]+ba[language={clean_lang}][ext=webm]/"
-            f"bv*{vh}[ext=webm]+ba[language={clean_lang}]/"
-            f"bv*{vh}+ba[language={clean_lang}]/"
-            f"bv*{vh}+ba[language^={base_lang}]/"
-            f"bv*{vh}[ext=webm][protocol^=http]+ba[ext=webm][protocol^=http]/"
-            f"bv*{vh}[ext=webm]+ba[ext=webm]/"
-            f"bv*{vh}+ba/b{vh}[ext=webm]/b{vh}[ext=mp4]/b{vh}/b"
+            f"bv*{vh}{no_timeline}+ba{no_timeline}[language={clean_lang}]/"
+            f"bv*{vh}{no_timeline}+ba{no_timeline}[language^={base_lang}]/"
+            f"bv*{vh}{no_timeline}+ba{no_timeline}/"
+            f"b{vh}{no_timeline}/b{no_timeline}"
         )
     if vh:
         return (
-            f"bv*{vh}[ext=webm][protocol^=http]+ba[ext=webm][protocol^=http]/"
-            f"bv*{vh}[ext=webm]+ba[ext=webm]/"
-            f"bv*{vh}[protocol^=http]+ba[protocol^=http]/"
-            f"bv*{vh}+ba/"
-            f"b{vh}[ext=webm]/b{vh}[ext=mp4]/b{vh}/b"
+            f"bv*{vh}{no_timeline}+ba{no_timeline}/"
+            f"b{vh}{no_timeline}/"
+            f"b{no_timeline}"
         )
-    return (
-        "bv*[ext=webm][protocol^=http]+ba[ext=webm][protocol^=http]/"
-        "bv*[ext=webm]+ba[ext=webm]/"
-        "bv*[protocol^=http]+ba[protocol^=http]/"
-        "bv*+ba/b[ext=webm]/b[ext=mp4]/b"
-    )
+    return f"bv*{no_timeline}+ba{no_timeline}/b{no_timeline}"
 
 
 async def _download_with_ytdlp(
@@ -1606,11 +1618,13 @@ async def _download_with_ytdlp(
     extra_args: list[str] = []
     if audio_only_format is not None:
         extra_args.extend(["--extract-audio", "--audio-format", audio_only_format, "--audio-quality", "0"])
-    elif embed_subs:
-        sub_expr = (sub_langs or "es.*,es,en.*,en").strip()
-        extra_args.extend(
-            ["--write-subs", "--sub-langs", sub_expr, "--embed-subs", "--remux-video", "mkv"]
-        )
+    else:
+        extra_args.extend(["-S", "res,fps"])
+        if embed_subs:
+            sub_expr = (sub_langs or "es.*,es,en.*,en").strip()
+            extra_args.extend(
+                ["--write-subs", "--sub-langs", sub_expr, "--embed-subs", "--remux-video", "mkv"]
+            )
 
     dest_root = dest_dir.resolve()
     rc, output_tail, saw_max_filesize = await _exec_ytdlp_download(

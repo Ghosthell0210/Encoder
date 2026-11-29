@@ -36,7 +36,7 @@ logger = logging.getLogger("hydrocompress.fast_transfer")
 
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB (máximo oficial de upload.GetFile)
 UPLOAD_PART_SIZE = 512 * 1024  # 512 KiB (máximo oficial de upload.SaveBigFilePart)
-MIN_FAST_TRANSFER_BYTES = 10 * 1024 * 1024  # Para < 10 MiB el método estándar ya es instantáneo
+MIN_FAST_TRANSFER_BYTES = 50 * 1024 * 1024  # Para < 50 MiB el método estándar ya es instantáneo
 
 ProgressCb = Callable[[int, int], Awaitable[None]]
 
@@ -328,7 +328,7 @@ async def _fast_upload_big_file(
     on_progress: ProgressCb | None = None,
     workers: int = 6,
 ) -> raw.types.InputFileBig:
-    """Sube un archivo >10 MiB en paralelo mediante upload.SaveBigFilePart (512 KiB).
+    """Sube un archivo >50 MiB en paralelo mediante upload.SaveBigFilePart (512 KiB).
 
     Usa hasta 8 conexiones TCP media independientes con 2 partes en vuelo por conexión
     para mantener alto rendimiento reduciendo pausas FloodWait de Telegram.
@@ -359,84 +359,93 @@ async def _fast_upload_big_file(
     uploaded_bytes = 0
     last_cb_time = 0.0
     progress_lock = asyncio.Lock()
+    active_workers = len(sessions) * in_flight_per_conn
     fd = os.open(str(file_path), os.O_RDONLY)
 
     try:
         async def _worker(sess: Session, stagger_idx: int) -> None:
-            nonlocal uploaded_bytes, last_cb_time
+            nonlocal uploaded_bytes, last_cb_time, active_workers
             consecutive_errors = 0
+            retired = False
             if stagger_idx > 0:
                 await asyncio.sleep(min(0.6, 0.05 * stagger_idx))
 
-            while True:
-                if cancel_event.is_set():
-                    raise JobCancelledError("Subida cancelada por el usuario.")
-                try:
-                    part_idx, retries = part_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    return
+            try:
+                while True:
+                    if cancel_event.is_set():
+                        raise JobCancelledError("Subida cancelada por el usuario.")
+                    try:
+                        part_idx, retries = part_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
 
-                offset = part_idx * UPLOAD_PART_SIZE
-                chunk = await asyncio.to_thread(os.pread, fd, UPLOAD_PART_SIZE, offset)
-                if not chunk:
-                    part_queue.task_done()
-                    continue
-
-                try:
-                    ok = await asyncio.wait_for(
-                        _session_invoke(
-                            sess,
-                            raw.functions.upload.SaveBigFilePart(
-                                file_id=file_id,
-                                file_part=part_idx,
-                                file_total_parts=total_parts,
-                                bytes=chunk,
-                            ),
-                        ),
-                        timeout=40.0,
-                    )
-                    if not ok:
-                        raise RuntimeError(f"SaveBigFilePart devolvió False en parte {part_idx}")
-
-                    consecutive_errors = 0
-                    should_notify = False
-                    async with progress_lock:
-                        uploaded_bytes += len(chunk)
-                        cur = uploaded_bytes
-                        now = time.monotonic()
-                        if cur >= total_size or (now - last_cb_time) >= 0.5:
-                            last_cb_time = now
-                            should_notify = True
-                    if should_notify and on_progress:
-                        await on_progress(min(cur, total_size), total_size)
-                except FloodWait as fw:
-                    wait_sec = int(getattr(fw, "value", 5)) + 1
-                    if wait_sec > 10:
-                        logger.warning("FloodWait de %ss en subida paralela (parte %d)", wait_sec, part_idx)
-                    else:
-                        logger.debug("Pausa FloodWait de %ss en subida paralela (parte %d)", wait_sec, part_idx)
-                    await asyncio.sleep(min(wait_sec, 30))
-                    if retries < 6:
-                        part_queue.put_nowait((part_idx, retries + 1))
-                    else:
-                        raise
-                except Exception as exc:
-                    consecutive_errors += 1
-                    if retries < 6:
-                        await asyncio.sleep(0.4 * (retries + 1))
-                        part_queue.put_nowait((part_idx, retries + 1))
-                        # Si esta conexión TCP específica está atascada, retirarla y dejar que las otras terminen
-                        if consecutive_errors >= 3 and len(sessions) > 2:
-                            logger.warning(
-                                "Una conexión de subida falló 3 veces seguidas (%s); retirando ese worker.",
-                                exc,
-                            )
-                            return
-                    else:
-                        raise exc
-                finally:
-                    with contextlib.suppress(ValueError):
+                    offset = part_idx * UPLOAD_PART_SIZE
+                    chunk = await asyncio.to_thread(os.pread, fd, UPLOAD_PART_SIZE, offset)
+                    if not chunk:
                         part_queue.task_done()
+                        continue
+
+                    try:
+                        ok = await asyncio.wait_for(
+                            _session_invoke(
+                                sess,
+                                raw.functions.upload.SaveBigFilePart(
+                                    file_id=file_id,
+                                    file_part=part_idx,
+                                    file_total_parts=total_parts,
+                                    bytes=chunk,
+                                ),
+                            ),
+                            timeout=40.0,
+                        )
+                        if not ok:
+                            raise RuntimeError(f"SaveBigFilePart devolvió False en parte {part_idx}")
+
+                        consecutive_errors = 0
+                        should_notify = False
+                        async with progress_lock:
+                            uploaded_bytes += len(chunk)
+                            cur = uploaded_bytes
+                            now = time.monotonic()
+                            if cur >= total_size or (now - last_cb_time) >= 0.5:
+                                last_cb_time = now
+                                should_notify = True
+                        if should_notify and on_progress:
+                            await on_progress(min(cur, total_size), total_size)
+                    except FloodWait as fw:
+                        wait_sec = int(getattr(fw, "value", 5)) + 1
+                        if wait_sec > 10:
+                            logger.warning("FloodWait de %ss en subida paralela (parte %d)", wait_sec, part_idx)
+                        else:
+                            logger.debug("Pausa FloodWait de %ss en subida paralela (parte %d)", wait_sec, part_idx)
+                        await asyncio.sleep(min(wait_sec, 30))
+                        if retries < 6:
+                            part_queue.put_nowait((part_idx, retries + 1))
+                        else:
+                            raise
+                    except Exception as exc:
+                        consecutive_errors += 1
+                        if retries < 6:
+                            await asyncio.sleep(0.4 * (retries + 1))
+                            part_queue.put_nowait((part_idx, retries + 1))
+                            # Si esta conexión TCP específica está atascada, retirarla sin bajar de 2 workers activos
+                            if consecutive_errors >= 3 and active_workers > 2:
+                                active_workers -= 1
+                                retired = True
+                                logger.warning(
+                                    "Una conexión de subida falló 3 veces seguidas (%s); retirando ese worker (quedan %d activos).",
+                                    exc,
+                                    active_workers,
+                                )
+                                return
+                        else:
+                            raise exc
+                    finally:
+                        with contextlib.suppress(ValueError):
+                            part_queue.task_done()
+            finally:
+                if not retired:
+                    active_workers = max(0, active_workers - 1)
 
         tasks = [
             asyncio.create_task(_worker(sess, idx * in_flight_per_conn + slot))
@@ -490,7 +499,7 @@ async def fast_send_video_or_doc(
     on_progress: ProgressCb | None = None,
     workers: int = 6,
 ) -> Message:
-    """Envía un video o documento usando subida paralela MTProto (>10 MiB) con respaldo estándar."""
+    """Envía un video o documento usando subida paralela MTProto (>50 MiB) con respaldo estándar."""
     total_size = file_path.stat().st_size
 
     async def _send_standard() -> Message:
