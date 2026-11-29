@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
+import aiohttp
 from hydrogram import Client, filters
+from hydrogram.errors import FloodWait
 from hydrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, User
 
 from config import BotConfig
@@ -50,8 +52,10 @@ from core.ui_helpers import (
     build_ls_item_keyboard,
     build_ls_keyboard,
     build_main_config_keyboard,
+    build_output_channel_keyboard,
     build_over2gb_url_choice_keyboard,
     build_presets_keyboard,
+    build_series_seasons_keyboard,
     build_start_keyboard,
     build_target_size_keyboard,
     build_tools_keyboard,
@@ -74,10 +78,12 @@ from core.uploader import (
 from core.user_session import UserSessionManager
 from core.web_sniffer import (
     DetectedChapter,
+    DetectedSeason,
     SeriesEpisodeMeta,
     WebPageContext,
     WebSniffResult,
     extract_series_episode_meta,
+    fetch_season_chapters,
     fetch_web_page_context,
     is_playwright_available,
     parse_episode_range,
@@ -169,6 +175,22 @@ class WebCaptureDraft:
     series_name: str = ""
     series_season: int = 1
     dedup_key: str = ""
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass(slots=True)
+class SeriesSeasonsDraft:
+    token: str
+    user_id: int
+    user_label: str
+    chat_id: int
+    page_url: str
+    series_name: str
+    seasons: list[DetectedSeason]
+    selected_height: int | None
+    mode_compress: bool
+    options: CompressionOptions
+    message: Message
     created_at: float = field(default_factory=time.time)
 
 
@@ -308,6 +330,7 @@ def register_user_handlers(
     ls_views: dict[str, LsViewState] = {}
     live_drafts: dict[str, LiveDraft] = {}
     web_drafts: dict[str, WebCaptureDraft] = {}
+    series_drafts: dict[str, SeriesSeasonsDraft] = {}
     dedup_drafts: dict[str, DedupDraft] = {}
     # user_id -> (session_or_token, mode)
     awaiting_input: dict[int, tuple[str, str]] = {}
@@ -326,6 +349,8 @@ def register_user_handlers(
             live_drafts.pop(tok, None)
         for tok in [k for k, v in web_drafts.items() if now - v.created_at > 3600]:
             web_drafts.pop(tok, None)
+        for tok in [k for k, v in series_drafts.items() if now - v.created_at > 3600]:
+            series_drafts.pop(tok, None)
         for tok in [k for k, v in dedup_drafts.items() if now - v.created_at > 1800]:
             dedup_drafts.pop(tok, None)
 
@@ -381,9 +406,15 @@ def register_user_handlers(
     async def _render_home_text(user_id: int) -> tuple[str, bool, bool]:
         opts, auto_mode = await _load_user_options(user_id)
         leech_mode = await _is_leech_mode(user_id)
+        out_ch_id, out_ch_title = await db.get_output_channel(user_id)
         active, pending = queue_mgr.get_queue_snapshot()
         auto_tag = "ACTIVADO" if auto_mode else "Manual"
         leech_tag = "ON (Solo descargar)" if leech_mode else "OFF (Encoder)"
+        out_tag = (
+            f"{out_ch_title or out_ch_id} ({out_ch_id})"
+            if out_ch_id
+            else "Chat privado del bot"
+        )
         text = (
             "🎬 **HydroCompress Bot**\n"
             f"`{DIVIDER}`\n"
@@ -391,6 +422,7 @@ def register_user_handlers(
             "⚙️ **Tu Perfil**\n"
             f"├ **Modo Lotes:** `{auto_tag}`\n"
             f"├ **Modo Leech:** `{leech_tag}`\n"
+            f"├ **Canal resultados:** `{out_tag[:52]}`\n"
             f"├ **Ajuste base:** {_format_saved_preset_line(opts)}\n"
             f"├ **Marca de agua:** `{opts.watermark_text or 'Ninguna'}`\n"
             f"└ **Cola actual:** `{len(active)}/{queue_mgr.concurrency_limit}` activos · `{len(pending)}` en espera\n\n"
@@ -406,6 +438,7 @@ def register_user_handlers(
             "🎬 **Compresión, Leech y Herramientas**",
             "├ `/start` — Menú principal interactivo",
             "├ `/leech [url|magnet]` — Bajar sin comprimir (o activar **Modo Leech**)",
+            "├ `/canal [id|@canal|off]` — Elegir un canal donde enviar los resultados",
             "├ `/canales [url]` — Seguir canales en vivo (grabación DVR automática + anti-duplicados)",
             "├ `/ls [carpeta]` — Explorar archivos del servidor, **descomprimir** (`.rar`/`.zip`/`.7z`/`.tar`), comprimir o enviar",
             "├ `/extract [url] [clave]` — Descargar y descomprimir directo en `/ls` (o responde a un `.rar`/`.zip`)",
@@ -719,17 +752,33 @@ def register_user_handlers(
         ]
         chaps = draft.sniff_result.chapters
         if len(chaps) > 1:
+            multi_season = len({c.season for c in chaps}) > 1
             lines.append(f"└ **Capítulos detectados:** `{len(chaps)}`")
             lines.append("")
             lines.append("📚 **Lista de Capítulos**")
             for idx, ch in enumerate(chaps[:10], start=1):
                 mark = " 👈" if ch.is_current else ""
-                num_tag = f"Cap {ch.number}" if ch.number is not None else f"#{idx}"
+                num_val = f"{ch.number}" if ch.number is not None else f"#{idx}"
+                num_tag = f"T{ch.season} Cap {num_val}" if multi_season else f"Cap {num_val}"
                 lines.append(f"├ `{num_tag}` · `{ch.title[:40]}`{mark}")
             if len(chaps) > 10:
                 lines.append(f"└ *...y {len(chaps) - 10} capítulos más (usa Rango ej. `2-6` o `Todos`)*")
         else:
             lines.append("└ **Capítulos:** `Video único`")
+        return "\n".join(lines)
+
+    def _build_series_seasons_text(draft: SeriesSeasonsDraft) -> str:
+        res_lbl = f"{draft.selected_height}p" if draft.selected_height else "Mejor automática"
+        mode_lbl = "🎬 Comprimir" if draft.mode_compress else "⬇️ Solo Descargar"
+        lines = [
+            "📚 **Serie con Varias Temporadas Detectada**",
+            f"`{DIVIDER}`",
+            f"├ **Serie:** `{draft.series_name[:60]}`",
+            f"├ **Temporadas:** `{len(draft.seasons)}` (ordenadas `1 → {len(draft.seasons)}`)",
+            f"└ **Calidad:** `{res_lbl}` · **Modo:** `{mode_lbl}`",
+            "",
+            "Elige una temporada concreta o descarga todas en orden ascendente:",
+        ]
         return "\n".join(lines)
 
     async def _enqueue_web_chapters(
@@ -739,9 +788,17 @@ def register_user_handlers(
     ) -> tuple[int, int]:
         queued = 0
         skipped_dup = 0
+        ordered_chapters = sorted(
+            chapters,
+            key=lambda c: (
+                c.season if c.season > 0 else draft.series_season,
+                c.number if c.number is not None else 999999,
+                c.url,
+            ),
+        )
         st0 = draft.sniff_result.streams[0] if draft.sniff_result.streams else None
         action_kind: ActionKind = "compress" if draft.mode_compress else "download_only"
-        for ch in chapters:
+        for ch in ordered_chapters:
             chap_key = make_canonical_item_key(ch.url)
             if (await db.is_item_processed(chap_key)) is not None or queue_mgr.has_active_dedup_key(chap_key):
                 skipped_dup += 1
@@ -770,16 +827,17 @@ def register_user_handlers(
                     dl_headers = dict(draft.url_info.custom_headers)
                     dl_cookies = dict(draft.url_info.custom_cookies)
 
+            eff_season = ch.season if ch.season > 0 else draft.series_season
             ch_meta = extract_series_episode_meta(
                 page_url=ch.url,
                 html_title=ch.title,
                 fallback_series=draft.series_name or draft.title,
-                fallback_season=draft.series_season,
+                fallback_season=eff_season,
             )
             if ch_meta and ch_meta.formatted_stem:
                 clean_stem = ch_meta.formatted_stem
             else:
-                ep_num_tag = f"S{max(1, draft.series_season):02d}E{ch.number:02d}" if ch.number is not None else "Capitulo"
+                ep_num_tag = f"S{max(1, eff_season):02d}E{ch.number:02d}" if ch.number is not None else "Capitulo"
                 base_clean = sanitize_filename_stem(
                     strip_bracketed_id(draft.series_name or ch.title or draft.title),
                     max_len=84,
@@ -790,14 +848,25 @@ def register_user_handlers(
             ch_opts.custom_output_name = clean_stem
 
             job_id = secrets.token_hex(4)
-            st_msg = await reply_target.reply_text(
+            msg_text = (
                 f"📚 **Capítulo En Cola · `{job_id}`**\n"
                 f"`{DIVIDER}`\n"
                 f"├ **Archivo:** `{fname[:56]}`\n"
                 f"└ **Modo:** `{'Comprimir' if draft.mode_compress else 'Solo Descargar'}` · "
-                f"`{f'{draft.selected_height}p' if draft.selected_height else 'Mejor auto'}`",
-                reply_markup=build_job_cancel_keyboard(job_id),
+                f"`{f'{draft.selected_height}p' if draft.selected_height else 'Mejor auto'}`"
             )
+            msg_kb = build_job_cancel_keyboard(job_id)
+            st_msg: Message | None = None
+            for attempt in range(3):
+                try:
+                    st_msg = await reply_target.reply_text(msg_text, reply_markup=msg_kb)
+                    break
+                except FloodWait as fw:
+                    wait_sec = float(getattr(fw, "value", 2) or 2) + 0.5
+                    if attempt >= 2 or wait_sec > 30:
+                        raise
+                    await asyncio.sleep(wait_sec)
+            assert st_msg is not None
             job = CompressionJob(
                 job_id=job_id,
                 user_id=draft.user_id,
@@ -818,6 +887,8 @@ def register_user_handlers(
             )
             await queue_mgr.enqueue(job)
             queued += 1
+            if len(ordered_chapters) > 5 and queued < len(ordered_chapters):
+                await asyncio.sleep(0.06)
         return queued, skipped_dup
 
     async def _handle_url_request(
@@ -891,6 +962,63 @@ def register_user_handlers(
             if page_ctx and page_ctx.series_meta
             else extract_series_episode_meta(url_text, page_ctx.title if page_ctx else "")
         )
+        # Si es ficha /series/... con 1 sola temporada y sin capítulos locales, cargar su /season/ automáticamente
+        if (
+            page_ctx is not None
+            and not maybe_non_video
+            and (early_series is None or early_series.episode is None)
+            and len(page_ctx.seasons) == 1
+            and len(page_ctx.chapters) <= 1
+        ):
+            s0 = page_ctx.seasons[0]
+            _, s_chaps = await fetch_season_chapters(
+                season_url=s0.url,
+                url_validator=_validate_external_url,
+                season_num=s0.number,
+            )
+            if s_chaps:
+                page_ctx.chapters = s_chaps
+
+        # Si es ficha /series/... con múltiples temporadas (2+), abrir selector de temporada o Todas
+        if (
+            page_ctx is not None
+            and not maybe_non_video
+            and (early_series is None or early_series.episode is None)
+            and len(page_ctx.seasons) >= 2
+        ):
+            tok = secrets.token_hex(5)
+            series_title = (
+                (early_series.series_name if early_series and early_series.series_name else "")
+                or page_ctx.title
+                or sanitize_filename_stem(raw_name, max_len=80)
+                or "Serie"
+            )
+            s_draft = SeriesSeasonsDraft(
+                token=tok,
+                user_id=user_id,
+                user_label=user_label,
+                chat_id=message.chat.id,
+                page_url=page_ctx.page_url,
+                series_name=series_title,
+                seasons=list(page_ctx.seasons),
+                selected_height=opts.max_height,
+                mode_compress=not is_leech,
+                options=opts,
+                message=await message.reply_text("🔎 **Analizando temporadas...**", quote=True),
+            )
+            series_drafts[tok] = s_draft
+            with contextlib.suppress(Exception):
+                await s_draft.message.edit_text(
+                    _build_series_seasons_text(s_draft),
+                    reply_markup=build_series_seasons_keyboard(
+                        tok=tok,
+                        seasons=[(s.number, s.title) for s in s_draft.seasons],
+                        selected_height=s_draft.selected_height,
+                        mode_compress=s_draft.mode_compress,
+                    ),
+                )
+            return
+
         is_series_batch_page = bool(
             page_ctx and len(page_ctx.chapters) > 1 and (early_series is None or early_series.episode is None)
         )
@@ -925,30 +1053,31 @@ def register_user_handlers(
 
         url_info: UrlProbeInfo | None = None
         probe_err = ""
-        try:
-            url_info = await probe_url_info(url_text, gofile_token=config.gofile_token)
-        except HostExtractionError as exc:
-            logger.warning("Servidor de archivos bloqueado o no disponible (%s): %s", url_text, exc)
-            with contextlib.suppress(Exception):
-                await probe_msg.edit_text(f"❌ {exc}")
-            return
-        except RuntimeError as exc:
-            err_txt = str(exc)
-            if any(
-                kw in err_txt.lower()
-                for kw in ("privada", "locales", "http://", "resolver", "reservadas")
-            ):
-                logger.warning("URL bloqueada por validación (%s): %s", url_text, err_txt)
+        if not is_series_batch_page:
+            try:
+                url_info = await probe_url_info(url_text, gofile_token=config.gofile_token)
+            except HostExtractionError as exc:
+                logger.warning("Servidor de archivos bloqueado o no disponible (%s): %s", url_text, exc)
                 with contextlib.suppress(Exception):
-                    await probe_msg.edit_text(f"❌ {err_txt}")
+                    await probe_msg.edit_text(f"❌ {exc}")
                 return
-            logger.warning("No se pudo pre-analizar URL %s: %s", url_text, err_txt)
-            probe_err = err_txt
-            url_info = None
-        except Exception as exc:
-            logger.exception("Fallo inesperado analizando URL %s", url_text)
-            probe_err = str(exc) or exc.__class__.__name__
-            url_info = None
+            except RuntimeError as exc:
+                err_txt = str(exc)
+                if any(
+                    kw in err_txt.lower()
+                    for kw in ("privada", "locales", "http://", "resolver", "reservadas")
+                ):
+                    logger.warning("URL bloqueada por validación (%s): %s", url_text, err_txt)
+                    with contextlib.suppress(Exception):
+                        await probe_msg.edit_text(f"❌ {err_txt}")
+                    return
+                logger.warning("No se pudo pre-analizar URL %s: %s", url_text, err_txt)
+                probe_err = err_txt
+                url_info = None
+            except Exception as exc:
+                logger.exception("Fallo inesperado analizando URL %s", url_text)
+                probe_err = str(exc) or exc.__class__.__name__
+                url_info = None
 
         dedup_key = make_canonical_item_key(
             url_text,
@@ -1653,6 +1782,114 @@ def register_user_handlers(
             f"└ **Último directo ID:** `{ch.last_live_id or 'Ninguno aún'}`"
         )
 
+    async def _render_output_channel_text(user_id: int) -> tuple[str, bool]:
+        ch_id, ch_title = await db.get_output_channel(user_id)
+        if ch_id:
+            status_block = (
+                f"├ **Estado:** `Activo (enviando resultados allí)`\n"
+                f"├ **Canal destino:** `{ch_title or 'Canal configurado'}`\n"
+                f"└ **ID:** `{ch_id}`"
+            )
+            has_ch = True
+        else:
+            status_block = (
+                "├ **Estado:** `Desactivado (enviando aquí en tu chat privado)`\n"
+                "└ **Canal destino:** `Ninguno`"
+            )
+            has_ch = False
+        text = (
+            "📤 **Canal de Resultados**\n"
+            f"`{DIVIDER}`\n"
+            f"{status_block}\n\n"
+            "Cuando configuras un canal, los videos descargados/comprimidos, audios y partes se publican allí para mantener limpio este chat *(aquí solo verás el progreso y el aviso final)*.\n\n"
+            "💡 **Cómo vincularlo:**\n"
+            "• Añade este bot como **administrador** con permiso para publicar mensajes en tu canal.\n"
+            "• Usa `/canal -1001234567890`, `/canal @TuCanal` o pulsa **⚙️ Configurar** y reenvía un post del canal."
+        )
+        return text, has_ch
+
+    async def _configure_output_channel_from_input(
+        user_id: int,
+        message: Message,
+        raw_input: str = "",
+    ) -> tuple[bool, str]:
+        cleaned = (raw_input or "").strip()
+        fwd_chat = getattr(message, "forward_from_chat", None)
+
+        if cleaned.lower() in {"off", "0", "clear", "desactivar", "borrar", "dm", "none"}:
+            await db.set_output_channel(user_id, None)
+            return True, "🏠 **Canal de resultados desactivado.** Los próximos archivos volverán a enviarse aquí."
+
+        peer: int | str | None = None
+        if fwd_chat is not None:
+            peer = fwd_chat.id
+        elif cleaned:
+            m_tme = re.match(r"^https?://t\.me/([A-Za-z0-9_]{4,})(?:/\d+)?/?$", cleaned, re.IGNORECASE)
+            if m_tme:
+                slug = m_tme.group(1)
+                if slug.lower() == "c":
+                    return False, "❌ Para enlaces privados `t.me/c/...`, envía el ID numérico `-100...` o reenvía un mensaje del canal."
+                peer = f"@{slug}"
+            elif cleaned.lstrip("-").isdigit():
+                peer = int(cleaned)
+            elif cleaned.startswith("@") and len(cleaned) >= 5:
+                peer = cleaned
+            else:
+                return False, "❌ Formato no válido. Envía `-1001234567890`, `@TuCanal`, `https://t.me/TuCanal`, `off` o reenvía un mensaje del canal."
+        else:
+            return False, "❌ Envía el ID (`-100...`), `@usuario` o reenvía un mensaje del canal."
+
+        try:
+            chat = await app.get_chat(peer)
+        except Exception as exc:
+            return False, f"❌ No pude acceder a ese chat/canal (`{exc}`). Asegúrate de haber añadido al bot."
+
+        chat_type_str = str(getattr(chat, "type", "")).lower()
+        chat_title = (getattr(chat, "title", None) or getattr(chat, "username", None) or str(chat.id)).strip()
+
+        if "channel" in chat_type_str:
+            try:
+                me = await app.get_me()
+                member = await app.get_chat_member(chat.id, me.id)
+                privs = getattr(member, "privileges", None)
+                status_s = str(getattr(member, "status", "")).lower()
+                can_post = bool(privs and getattr(privs, "can_post_messages", False))
+                if "administrator" not in status_s and "owner" not in status_s and "creator" not in status_s:
+                    return False, f"❌ El bot debe ser **administrador** en **{chat_title}** con permiso para publicar mensajes."
+                if privs is not None and not can_post:
+                    return False, f"❌ El bot es admin en **{chat_title}**, pero no tiene activado el permiso **Publicar mensajes**."
+            except Exception as exc:
+                return False, f"❌ No pude verificar mis permisos de administrador en **{chat_title}** (`{exc}`)."
+
+        await db.set_output_channel(user_id, chat.id, chat_title)
+        return True, f"✅ **Canal de resultados guardado:** `{chat_title}` (`{chat.id}`)"
+
+    @app.on_message(filters.private & filters.command("canal"))
+    async def cmd_canal(_client: Client, message: Message) -> None:
+        if not await _check_access(message):
+            return
+        user_id = message.from_user.id
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) >= 2 and parts[1].strip():
+            ok, feedback = await _configure_output_channel_from_input(user_id, message, parts[1].strip())
+            if not ok:
+                await message.reply_text(feedback)
+                return
+            txt, has_ch = await _render_output_channel_text(user_id)
+            await message.reply_text(
+                f"{feedback}\n\n{txt}",
+                reply_markup=build_output_channel_keyboard(has_ch),
+                disable_web_page_preview=True,
+            )
+            return
+
+        txt, has_ch = await _render_output_channel_text(user_id)
+        await message.reply_text(
+            txt,
+            reply_markup=build_output_channel_keyboard(has_ch),
+            disable_web_page_preview=True,
+        )
+
     @app.on_message(filters.private & filters.command("canales"))
     async def cmd_canales(_client: Client, message: Message) -> None:
         if not await _check_access(message):
@@ -1689,7 +1926,7 @@ def register_user_handlers(
         )
 
     @app.on_callback_query(
-        filters.regex(r"^home:(main|queue|stats|help|canales|toggle_auto|toggle_leech)$")
+        filters.regex(r"^home:(main|queue|stats|help|canales|outchan|toggle_auto|toggle_leech)$")
     )
     async def cb_home(_client: Client, query: CallbackQuery) -> None:
         user_id = query.from_user.id
@@ -1775,6 +2012,17 @@ def register_user_handlers(
                 )
             return
 
+        if action == "outchan":
+            await query.answer()
+            txt, has_ch = await _render_output_channel_text(user_id)
+            with contextlib.suppress(Exception):
+                await query.message.edit_text(
+                    txt,
+                    reply_markup=build_output_channel_keyboard(has_ch),
+                    disable_web_page_preview=True,
+                )
+            return
+
         if action == "help":
             await query.answer()
             with contextlib.suppress(Exception):
@@ -1782,6 +2030,33 @@ def register_user_handlers(
                     _render_help_text(is_owner),
                     reply_markup=build_back_home_keyboard(),
                 )
+
+    @app.on_callback_query(filters.regex(r"^outchan:(set|clear)$"))
+    async def cb_outchan(_client: Client, query: CallbackQuery) -> None:
+        user_id = query.from_user.id
+        if not await db.is_authorized(user_id, config.owner_id):
+            await query.answer("Acceso restringido.", show_alert=True)
+            return
+        action = query.data.split(":", 1)[1]
+        if action == "clear":
+            await db.set_output_channel(user_id, None)
+            await query.answer("Resultados volverán al chat privado")
+            txt, has_ch = await _render_output_channel_text(user_id)
+            with contextlib.suppress(Exception):
+                await query.message.edit_text(
+                    txt,
+                    reply_markup=build_output_channel_keyboard(has_ch),
+                    disable_web_page_preview=True,
+                )
+            return
+
+        awaiting_input[user_id] = ("outchan", "outchan_set")
+        await query.answer("Envía el ID, @usuario o reenvía un post del canal")
+        await query.message.reply_text(
+            "📤 **Configurar Canal de Resultados**\n"
+            "Envía el ID (`-1001234567890`), `@TuCanal` o **reenvía cualquier mensaje desde el canal**.\n"
+            "*(Escribe `off` para desactivar o `cancelar` para salir.)*"
+        )
 
     # ── Recepción de Video, Documento de Video o Subtítulo Externo (.srt/.ass) ─
 
@@ -1792,8 +2067,24 @@ def register_user_handlers(
         user_id = message.from_user.id
         user_label = _format_user_label(message.from_user)
 
-        # 0. ¿Estaba esperando un archivo de subtítulo externo (.srt / .ass / .vtt)?
+        # 0. ¿Estaba esperando configurar canal de resultados mediante reenvío multimedia?
         pending_state = awaiting_input.get(user_id)
+        if pending_state and pending_state[1] == "outchan_set" and getattr(message, "forward_from_chat", None):
+            awaiting_input.pop(user_id, None)
+            ok, feedback = await _configure_output_channel_from_input(user_id, message, "")
+            if not ok:
+                awaiting_input[user_id] = ("outchan", "outchan_set")
+                await message.reply_text(f"{feedback}\n*(Escribe `cancelar` para abortar.)*")
+                return
+            txt, has_ch = await _render_output_channel_text(user_id)
+            await message.reply_text(
+                f"{feedback}\n\n{txt}",
+                reply_markup=build_output_channel_keyboard(has_ch),
+                disable_web_page_preview=True,
+            )
+            return
+
+        # 0b. ¿Estaba esperando un archivo de subtítulo externo (.srt / .ass / .vtt)?
         if pending_state and pending_state[1] == "attach_sub" and message.document:
             if not _is_subtitle_document(message):
                 await message.reply_text(
@@ -1927,6 +2218,7 @@ def register_user_handlers(
                 "id",
                 "auto",
                 "leech",
+                "canal",
                 "canales",
                 "ls",
                 "extract",
@@ -1985,9 +2277,27 @@ def register_user_handlers(
                 await message.reply_text(f"⚠️ {exc}")
             return
 
-        # 1. Inputs interactivos del panel inline (/ls, comprimido, canales, rango capítulos o DraftSession)
+        # 1. Inputs interactivos del panel inline (/ls, comprimido, canal, canales, rango capítulos o DraftSession)
         if user_id in awaiting_input:
             sid, mode = awaiting_input.pop(user_id)
+
+            if mode == "outchan_set":
+                if text.lower() in {"cancelar", "cancel"}:
+                    with contextlib.suppress(Exception):
+                        await message.delete()
+                    return
+                ok, feedback = await _configure_output_channel_from_input(user_id, message, text)
+                if not ok:
+                    awaiting_input[user_id] = (sid, "outchan_set")
+                    await message.reply_text(f"{feedback}\n*(Envía otro ID/@canal o `cancelar`.)*")
+                    return
+                txt, has_ch = await _render_output_channel_text(user_id)
+                await message.reply_text(
+                    f"{feedback}\n\n{txt}",
+                    reply_markup=build_output_channel_keyboard(has_ch),
+                    disable_web_page_preview=True,
+                )
+                return
 
             if mode == "add_channel":
                 if text.lower() in {"cancelar", "cancel"}:
@@ -4007,6 +4317,221 @@ def register_user_handlers(
                     f"├ **Encolados:** `{queued}` capítulos\n"
                     f"├ **Calidad:** `{f'{draft.selected_height}p' if draft.selected_height else 'Mejor auto'}`\n"
                     f"└ **Modo:** `{'Comprimir' if draft.mode_compress else 'Solo Descargar'}`"
+                    f"{dup_note}"
+                )
+
+    @app.on_callback_query(filters.regex(r"^serpick:"))
+    async def cb_series_seasons(_client: Client, query: CallbackQuery) -> None:
+        parts = query.data.split(":")
+        if len(parts) < 3:
+            await query.answer()
+            return
+        tok, action = parts[1], parts[2]
+        s_draft = series_drafts.get(tok)
+        if not s_draft:
+            await query.answer("Esta selección de temporadas expiró. Reenvía el enlace.", show_alert=True)
+            return
+        if query.from_user.id != s_draft.user_id and query.from_user.id != config.owner_id:
+            await query.answer("Solo quien envió el enlace puede controlarlo.", show_alert=True)
+            return
+
+        if action == "cancel":
+            series_drafts.pop(tok, None)
+            await query.answer("Cancelado")
+            with contextlib.suppress(Exception):
+                await s_draft.message.edit_text("✖ Selección de temporadas cancelada.")
+            return
+
+        if action == "res" and len(parts) >= 4:
+            val = parts[3]
+            s_draft.selected_height = None if val == "auto" else int(val)
+            await query.answer(
+                f"Calidad: {f'{s_draft.selected_height}p' if s_draft.selected_height else 'Mejor auto'}"
+            )
+            with contextlib.suppress(Exception):
+                await s_draft.message.edit_text(
+                    _build_series_seasons_text(s_draft),
+                    reply_markup=build_series_seasons_keyboard(
+                        tok=tok,
+                        seasons=[(s.number, s.title) for s in s_draft.seasons],
+                        selected_height=s_draft.selected_height,
+                        mode_compress=s_draft.mode_compress,
+                    ),
+                )
+            return
+
+        if action == "mode" and len(parts) >= 4:
+            s_draft.mode_compress = parts[3] == "compress"
+            await query.answer("🎬 Comprimir" if s_draft.mode_compress else "⬇️ Solo Descargar")
+            with contextlib.suppress(Exception):
+                await s_draft.message.edit_text(
+                    _build_series_seasons_text(s_draft),
+                    reply_markup=build_series_seasons_keyboard(
+                        tok=tok,
+                        seasons=[(s.number, s.title) for s in s_draft.seasons],
+                        selected_height=s_draft.selected_height,
+                        mode_compress=s_draft.mode_compress,
+                    ),
+                )
+            return
+
+        if action == "season" and len(parts) >= 4 and parts[3].isdigit():
+            idx = int(parts[3])
+            if idx < 0 or idx >= len(s_draft.seasons):
+                await query.answer("Temporada inválida.", show_alert=True)
+                return
+            chosen = s_draft.seasons[idx]
+            await query.answer(f"Cargando {chosen.title[:28]}...")
+            if not chosen.chapters:
+                with contextlib.suppress(Exception):
+                    await s_draft.message.edit_text(
+                        f"🔎 **Cargando capítulos de `{chosen.title[:48]}`...**"
+                    )
+                _, loaded = await fetch_season_chapters(
+                    season_url=chosen.url,
+                    url_validator=_validate_external_url,
+                    season_num=chosen.number,
+                )
+                chosen.chapters = loaded
+            if not chosen.chapters:
+                with contextlib.suppress(Exception):
+                    await s_draft.message.edit_text(
+                        f"⚠️ No encontré capítulos en `{chosen.title[:48]}`.\n"
+                        "Prueba elegir otra temporada o cancelar.",
+                        reply_markup=build_series_seasons_keyboard(
+                            tok=tok,
+                            seasons=[(s.number, s.title) for s in s_draft.seasons],
+                            selected_height=s_draft.selected_height,
+                            mode_compress=s_draft.mode_compress,
+                        ),
+                    )
+                return
+
+            series_drafts.pop(tok, None)
+            new_tok = secrets.token_hex(5)
+            sniff_stub = WebSniffResult(
+                page_url=chosen.url,
+                title=f"{s_draft.series_name} - T{chosen.number}",
+                streams=[],
+                chapters=list(chosen.chapters),
+            )
+            w_draft = WebCaptureDraft(
+                token=new_tok,
+                user_id=s_draft.user_id,
+                user_label=s_draft.user_label,
+                chat_id=s_draft.chat_id,
+                page_url=chosen.url,
+                title=f"{s_draft.series_name} (Temporada {chosen.number})",
+                filename=f"{s_draft.series_name}.mp4",
+                url_info=None,
+                sniff_result=sniff_stub,
+                selected_height=s_draft.selected_height,
+                mode_compress=s_draft.mode_compress,
+                options=s_draft.options.clone(),
+                message=s_draft.message,
+                has_current_video=False,
+                series_name=s_draft.series_name,
+                series_season=chosen.number,
+                dedup_key=make_canonical_item_key(chosen.url),
+            )
+            web_drafts[new_tok] = w_draft
+            with contextlib.suppress(Exception):
+                await s_draft.message.edit_text(
+                    _build_web_capture_text(w_draft),
+                    reply_markup=build_web_capture_keyboard(
+                        tok=new_tok,
+                        url_info=None,
+                        selected_height=w_draft.selected_height,
+                        mode_compress=w_draft.mode_compress,
+                        chapters_count=len(chosen.chapters),
+                        has_current_video=False,
+                    ),
+                )
+            return
+
+        if action == "all":
+            await query.answer("Recopilando todas las temporadas...")
+            series_drafts.pop(tok, None)
+            with contextlib.suppress(Exception):
+                await s_draft.message.edit_text(
+                    f"📚 **Recopilando capítulos de `{len(s_draft.seasons)}` temporadas en orden ascendente...**"
+                )
+            all_chapters: list[DetectedChapter] = []
+            seen_urls: set[str] = set()
+            ordered_seasons = sorted(s_draft.seasons, key=lambda s: (s.number, s.url))
+            missing_seasons = [s_obj for s_obj in ordered_seasons if not s_obj.chapters]
+            if missing_seasons:
+                sem = asyncio.Semaphore(4)
+                timeout = aiohttp.ClientTimeout(total=10.0, sock_connect=5.0, sock_read=6.0)
+                async with aiohttp.ClientSession(timeout=timeout) as shared_session:
+
+                    async def _load_one(s_obj: DetectedSeason) -> None:
+                        async with sem:
+                            _, loaded = await fetch_season_chapters(
+                                season_url=s_obj.url,
+                                url_validator=_validate_external_url,
+                                season_num=s_obj.number,
+                                session=shared_session,
+                            )
+                            s_obj.chapters = loaded
+
+                    await asyncio.gather(*(_load_one(s_obj) for s_obj in missing_seasons))
+
+            for s_obj in ordered_seasons:
+                for ch in sorted(
+                    s_obj.chapters,
+                    key=lambda c: (c.number if c.number is not None else 999999, c.url),
+                ):
+                    norm_u = make_canonical_item_key(ch.url)
+                    if norm_u in seen_urls:
+                        continue
+                    seen_urls.add(norm_u)
+                    ch.season = s_obj.number
+                    all_chapters.append(ch)
+
+            if not all_chapters:
+                with contextlib.suppress(Exception):
+                    await s_draft.message.edit_text("❌ No se encontraron capítulos en las temporadas detectadas.")
+                return
+
+            batch_draft = WebCaptureDraft(
+                token=tok,
+                user_id=s_draft.user_id,
+                user_label=s_draft.user_label,
+                chat_id=s_draft.chat_id,
+                page_url=s_draft.page_url,
+                title=s_draft.series_name,
+                filename=f"{s_draft.series_name}.mp4",
+                url_info=None,
+                sniff_result=WebSniffResult(
+                    page_url=s_draft.page_url,
+                    title=s_draft.series_name,
+                    streams=[],
+                    chapters=all_chapters,
+                ),
+                selected_height=s_draft.selected_height,
+                mode_compress=s_draft.mode_compress,
+                options=s_draft.options.clone(),
+                message=s_draft.message,
+                has_current_video=False,
+                series_name=s_draft.series_name,
+                series_season=ordered_seasons[0].number,
+                dedup_key=make_canonical_item_key(s_draft.page_url),
+            )
+            queued, skipped = await _enqueue_web_chapters(
+                batch_draft,
+                all_chapters,
+                s_draft.message,
+            )
+            dup_note = f"\n♻️ **Omitidos (ya procesados/en cola):** `{skipped}`" if skipped else ""
+            with contextlib.suppress(Exception):
+                await s_draft.message.edit_text(
+                    f"📚 **Todas las Temporadas Encoladas (`{len(ordered_seasons)}` temps)**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Serie:** `{s_draft.series_name[:52]}`\n"
+                    f"├ **Encolados:** `{queued}` capítulos *(orden Cap 1 → último)*\n"
+                    f"├ **Calidad:** `{f'{s_draft.selected_height}p' if s_draft.selected_height else 'Mejor auto'}`\n"
+                    f"└ **Modo:** `{'Comprimir' if s_draft.mode_compress else 'Solo Descargar'}`"
                     f"{dup_note}"
                 )
 

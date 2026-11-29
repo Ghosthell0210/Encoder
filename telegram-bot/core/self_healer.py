@@ -129,7 +129,7 @@ class SelfHealingSupervisor:
         self._running = True
         self.stats.started_at = time.time()
         self._task = asyncio.create_task(self._watch_loop())
-        logger.info("Supervisor de Auto-Reparación iniciado (intervalo=%.0fs).", self.check_interval_sec)
+        logger.debug("Supervisor de Auto-Reparación iniciado (intervalo=%.0fs).", self.check_interval_sec)
 
     async def stop(self) -> None:
         self._running = False

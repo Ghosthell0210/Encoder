@@ -52,6 +52,7 @@ USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("ls", "Explorar archivos del servidor y descomprimir"),
     BotCommand("extract", "Descomprimir archivo o enlace .zip/.rar/.7z en /ls"),
     BotCommand("auto", "Activar o desactivar Modo Lotes automático"),
+    BotCommand("canal", "Configurar canal donde enviar los resultados"),
     BotCommand("canales", "Seguir canales en vivo y gestionar anti-duplicados"),
     BotCommand("mediainfo", "Ficha técnica MediaInfo (responde a un video)"),
     BotCommand("ss", "Cuadrícula 3×3 de capturas (responde a un video)"),
@@ -87,7 +88,7 @@ async def _sync_bot_commands(app: Client, owner_id: int) -> None:
     """Registra el menú nativo '/' en Telegram separado por rol (usuarios vs dueño)."""
     try:
         await app.set_bot_commands(USER_BOT_COMMANDS, scope=BotCommandScopeDefault())
-        logger.info("Menú de comandos de usuario registrado (%d comandos).", len(USER_BOT_COMMANDS))
+        logger.debug("Menú de comandos de usuario registrado (%d comandos).", len(USER_BOT_COMMANDS))
     except Exception as exc:
         logger.warning("No se pudieron registrar los comandos por defecto: %s", exc)
 
@@ -96,7 +97,7 @@ async def _sync_bot_commands(app: Client, owner_id: int) -> None:
             OWNER_BOT_COMMANDS,
             scope=BotCommandScopeChat(chat_id=owner_id),
         )
-        logger.info("Menú de comandos de dueño registrado para %s (%d comandos).", owner_id, len(OWNER_BOT_COMMANDS))
+        logger.debug("Menú de comandos de dueño registrado para %s (%d comandos).", owner_id, len(OWNER_BOT_COMMANDS))
     except Exception as exc:
         logger.warning("No se pudo registrar el menú extendido del dueño (%s): %s", owner_id, exc)
 
@@ -105,12 +106,11 @@ def _check_tgcrypto() -> None:
     try:
         import tgcrypto  # noqa: F401
 
-        logger.info("TgCrypto C-extension activa: transferencias MTProto a máxima velocidad.")
+        logger.debug("TgCrypto C-extension activa: transferencias MTProto a máxima velocidad.")
     except ImportError:
         if sys.version_info >= (3, 12):
-            logger.info(
-                "TgCrypto no trae rueda precompilada para Python %d.%d; usando cifrado MTProto puro Python "
-                "(si quieres máxima velocidad C, selecciona imagen Python 3.11 en Startup).",
+            logger.debug(
+                "TgCrypto no trae rueda precompilada para Python %d.%d; usando cifrado MTProto puro Python.",
                 sys.version_info.major,
                 sys.version_info.minor,
             )
@@ -132,22 +132,28 @@ async def main() -> None:
     config = BotConfig.from_env()
     log_file = setup_logging(config.data_dir / "bot.log")
     install_job_log_handler()
-    logger.info("Registro rotativo y Auto-Log por trabajo activos en: %s", log_file)
+    logger.debug("Registro rotativo y Auto-Log por trabajo activos en: %s", log_file)
 
     # Instala ffmpeg/ffprobe y yt-dlp automáticamente sin root si faltan
     ensure_ffmpeg(config.bin_dir)
     ytdlp_cmd = await asyncio.to_thread(ensure_ytdlp, config.bin_dir)
-    logger.info("Soporte yt-dlp (YouTube/TikTok/redes): %s", "DISPONIBLE" if ytdlp_cmd else "NO disponible")
+    if not ytdlp_cmd:
+        logger.warning("yt-dlp no disponible al arranque; se reintentará al recibir enlaces.")
     curl_ok = await asyncio.to_thread(ensure_curl_cffi)
-    logger.info("Soporte curl-cffi (anti-Cloudflare): %s", "DISPONIBLE" if curl_ok else "NO disponible")
+    if not curl_ok:
+        logger.debug("curl-cffi no disponible al arranque.")
     sevenzip_exe = await asyncio.to_thread(ensure_7zz, config.bin_dir)
-    logger.info("Soporte 7zz (RAR4/RAR5/7z): %s", sevenzip_exe if sevenzip_exe else "NO disponible")
-    logger.info(
-        "Soporte Magnet/Torrent (libtorrent): %s",
-        "DISPONIBLE" if has_libtorrent() else "se instalará bajo demanda",
-    )
+    if not sevenzip_exe:
+        logger.debug("7zz no disponible al arranque.")
     av1_ok = await is_encoder_available("libsvtav1")
-    logger.info("Soporte AV1 (libsvtav1): %s", "DISPONIBLE" if av1_ok else "NO encontrado en este FFmpeg")
+    logger.debug(
+        "Binarios listos: yt-dlp=%s | curl-cffi=%s | 7zz=%s | libtorrent=%s | AV1=%s",
+        bool(ytdlp_cmd),
+        curl_ok,
+        bool(sevenzip_exe),
+        has_libtorrent(),
+        av1_ok,
+    )
     _check_tgcrypto()
     _clean_startup_temps(config)
 

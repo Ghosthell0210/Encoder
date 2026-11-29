@@ -322,7 +322,7 @@ class QueueManager:
         for idx in range(2):
             self._workers.append(asyncio.create_task(self._worker_loop(idx + 1)))
         self._maint_task = asyncio.create_task(self._maintenance_loop())
-        logger.info(
+        logger.debug(
             "Cola iniciada (concurrencia=%s, hilos totales=%s).",
             self._concurrency_limit,
             self.config.max_cpu_threads,
@@ -392,7 +392,7 @@ class QueueManager:
                 for sid in expired_sids:
                     await asyncio.to_thread(self.release_session_cache, sid)
                 if expired_sids:
-                    logger.info("Mantenimiento: liberados %d cachés de sesión expirados.", len(expired_sids))
+                    logger.debug("Mantenimiento: liberados %d cachés de sesión expirados.", len(expired_sids))
 
                 # Limpiar tokens de re-compresión > 24h
                 for tok in [k for k, v in list(self._recompress_sources.items()) if now - v.created_at > 86400]:
@@ -1120,23 +1120,43 @@ class QueueManager:
                     reply_markup=cancel_kb,
                     force=True,
                 )
-                await self.client.send_audio(
-                    chat_id=job.chat_id,
-                    audio=str(input_path),
-                    duration=int(round(audio_dur)),
-                    title=input_path.stem[:64],
-                    file_name=input_path.name,
-                )
+                target_chat_id, target_title, is_ext_ch = await self._resolve_delivery_target(job)
+                fallback_note = ""
+                try:
+                    sent_audio = await self.client.send_audio(
+                        chat_id=target_chat_id,
+                        audio=str(input_path),
+                        duration=int(round(audio_dur)),
+                        title=input_path.stem[:64],
+                        file_name=input_path.name,
+                    )
+                except Exception as exc:
+                    if not is_ext_ch:
+                        raise
+                    logger.warning("Fallo enviando audio al canal destino %s (%s); enviando al DM.", target_chat_id, exc)
+                    sent_audio = await self.client.send_audio(
+                        chat_id=job.chat_id,
+                        audio=str(input_path),
+                        duration=int(round(audio_dur)),
+                        title=input_path.stem[:64],
+                        file_name=input_path.name,
+                    )
+                    is_ext_ch = False
+                    target_chat_id = job.chat_id
+                    fallback_note = "\n⚠️ *No pude publicar en tu canal; enviado aquí.*"
                 with contextlib.suppress(Exception):
                     await job.status_message.delete()
                 lang_note = f"\n├ **Idioma:** `{job.audio_lang}`" if job.audio_lang else ""
+                dest_line = self._channel_delivery_line(is_ext_ch, target_chat_id, target_title, sent_audio)
                 await self.client.send_message(
                     job.chat_id,
                     f"🎵 **Audio Directo ({target_fmt.upper()})**\n"
                     f"`{DIVIDER}`\n"
                     f"├ **Archivo:** `{input_path.name[:68]}`{lang_note}\n"
                     f"├ **Peso:** `{human_bytes(audio_size)}` · **Duración:** `{human_duration(audio_dur)}`\n"
-                    f"└ **Tiempo:** `{human_duration(elapsed)}`",
+                    f"{dest_line}"
+                    f"└ **Tiempo:** `{human_duration(elapsed)}`{fallback_note}",
+                    disable_web_page_preview=True,
                 )
                 outcome = "Completado con avisos" if collector.has_issues else "Completado"
                 return
@@ -1389,23 +1409,43 @@ class QueueManager:
                 metrics = await monitor.stop()
                 elapsed = time.time() - (job.started_at or time.time())
                 audio_size = audio_path.stat().st_size
-                await self.client.send_audio(
-                    chat_id=job.chat_id,
-                    audio=str(audio_path),
-                    duration=int(round(media.duration)),
-                    title=audio_path.stem[:64],
-                    file_name=audio_path.name,
-                )
+                target_chat_id, target_title, is_ext_ch = await self._resolve_delivery_target(job)
+                fallback_note = ""
+                try:
+                    sent_audio = await self.client.send_audio(
+                        chat_id=target_chat_id,
+                        audio=str(audio_path),
+                        duration=int(round(media.duration)),
+                        title=audio_path.stem[:64],
+                        file_name=audio_path.name,
+                    )
+                except Exception as exc:
+                    if not is_ext_ch:
+                        raise
+                    logger.warning("Fallo enviando audio al canal destino %s (%s); enviando al DM.", target_chat_id, exc)
+                    sent_audio = await self.client.send_audio(
+                        chat_id=job.chat_id,
+                        audio=str(audio_path),
+                        duration=int(round(media.duration)),
+                        title=audio_path.stem[:64],
+                        file_name=audio_path.name,
+                    )
+                    is_ext_ch = False
+                    target_chat_id = job.chat_id
+                    fallback_note = "\n⚠️ *No pude publicar en tu canal; enviado aquí.*"
                 with contextlib.suppress(Exception):
                     await job.status_message.delete()
+                dest_line = self._channel_delivery_line(is_ext_ch, target_chat_id, target_title, sent_audio)
                 await self.client.send_message(
                     job.chat_id,
                     f"🎵 **Audio Extraído ({fmt.upper()})**\n"
                     f"`{DIVIDER}`\n"
                     f"├ **Archivo:** `{audio_path.name[:68]}`\n"
                     f"├ **Peso:** `{human_bytes(audio_size)}` · **Duración:** `{human_duration(media.duration)}`\n"
+                    f"{dest_line}"
                     f"├ **Consumo pico:** RAM `{human_bytes(metrics.peak_ram_bytes)}` · CPU `{metrics.peak_cpu_pct:.0f}%`\n"
-                    f"└ **Tiempo:** `{human_duration(elapsed)}`",
+                    f"└ **Tiempo:** `{human_duration(elapsed)}`{fallback_note}",
+                    disable_web_page_preview=True,
                 )
                 outcome = "Completado con avisos" if collector.has_issues else "Completado"
                 return
@@ -1853,6 +1893,9 @@ class QueueManager:
             delete_source_after=delete_source_after,
         )
 
+        target_chat_id, target_title, is_ext_ch = await self._resolve_delivery_target(job)
+        last_sent_msg: Any = None
+        fallback_note = ""
         total_parts = len(parts)
         for idx, part_path in enumerate(parts, start=1):
             if job.cancel_event.is_set():
@@ -1892,20 +1935,44 @@ class QueueManager:
                 force=True,
             )
 
-            await fast_send_video_or_doc(
-                client=self.client,
-                chat_id=job.chat_id,
-                file_path=part_path,
-                duration=int(round(part_media.duration)),
-                width=part_media.width,
-                height=part_media.height,
-                thumb_path=thumb_path,
-                caption=f"📦 Parte {idx}/{total_parts} · {human_bytes(part_size)} · {human_duration(part_media.duration)}",
-                send_as_doc=True,
-                cancel_event=job.cancel_event,
-                on_progress=_part_progress,
-                workers=self.config.fast_transfer_workers,
-            )
+            try:
+                last_sent_msg = await fast_send_video_or_doc(
+                    client=self.client,
+                    chat_id=target_chat_id,
+                    file_path=part_path,
+                    duration=int(round(part_media.duration)),
+                    width=part_media.width,
+                    height=part_media.height,
+                    thumb_path=thumb_path,
+                    caption=f"📦 Parte {idx}/{total_parts} · {human_bytes(part_size)} · {human_duration(part_media.duration)}",
+                    send_as_doc=True,
+                    cancel_event=job.cancel_event,
+                    on_progress=_part_progress,
+                    workers=self.config.fast_transfer_workers,
+                )
+            except JobCancelledError:
+                raise
+            except Exception as exc:
+                if not is_ext_ch:
+                    raise
+                logger.warning("Fallo enviando parte al canal destino %s (%s); usando DM.", target_chat_id, exc)
+                is_ext_ch = False
+                target_chat_id = job.chat_id
+                fallback_note = "\n⚠️ *No pude publicar en tu canal; enviado aquí.*"
+                last_sent_msg = await fast_send_video_or_doc(
+                    client=self.client,
+                    chat_id=job.chat_id,
+                    file_path=part_path,
+                    duration=int(round(part_media.duration)),
+                    width=part_media.width,
+                    height=part_media.height,
+                    thumb_path=thumb_path,
+                    caption=f"📦 Parte {idx}/{total_parts} · {human_bytes(part_size)} · {human_duration(part_media.duration)}",
+                    send_as_doc=True,
+                    cancel_event=job.cancel_event,
+                    on_progress=_part_progress,
+                    workers=self.config.fast_transfer_workers,
+                )
             with contextlib.suppress(OSError):
                 part_path.unlink()
 
@@ -1930,6 +1997,7 @@ class QueueManager:
             if input_size == total_output_size
             else f"├ **Peso:** `{human_bytes(input_size)}` → `{human_bytes(total_output_size)}` (`{sign}{abs(reduction_pct):.1f}%`)\n"
         )
+        dest_line = self._channel_delivery_line(is_ext_ch, target_chat_id, target_title, last_sent_msg)
         await self.client.send_message(
             job.chat_id,
             f"📱 **Entrega en `{total_parts}` Partes Completada**\n"
@@ -1937,9 +2005,11 @@ class QueueManager:
             f"├ **Archivo base:** `{source_path.name[:64]}`\n"
             f"{weight_line}"
             f"├ **Video:** `{out_media.width}×{out_media.height}` · `{human_duration(out_media.duration)}` (`Documento · Reproductor MX`)\n"
+            f"{dest_line}"
             f"{notes_line}"
             f"{usage_line}"
-            f"└ **Tiempo total:** `{human_duration(elapsed_total)}`",
+            f"└ **Tiempo total:** `{human_duration(elapsed_total)}`{fallback_note}",
+            disable_web_page_preview=True,
         )
 
     async def _deliver_raw_stream_parts(
@@ -1961,7 +2031,13 @@ class QueueManager:
         total_verified_bytes = 0
         # (part_name, chunk_len, sha256_hex, url, provider)
         gofile_links: list[tuple[str, int, str, str, str]] = []
-        target_label = "GoFile" if target == "gofile" else "Telegram"
+        raw_target_chat_id, target_title, is_ext_ch = await self._resolve_delivery_target(job)
+        last_raw_msg: Any = None
+        fallback_note = ""
+        if target == "telegram":
+            last_raw_chat_id = raw_target_chat_id
+        else:
+            last_raw_chat_id = job.chat_id
 
         for idx in range(1, total_parts + 1):
             if job.cancel_event.is_set():
@@ -2070,23 +2146,50 @@ class QueueManager:
                     )
                     gofile_links.append((part_name, chunk_len, part_sha, res.url, res.provider))
                 else:
-                    await fast_send_video_or_doc(
-                        client=self.client,
-                        chat_id=job.chat_id,
-                        file_path=part_path,
-                        duration=0,
-                        width=0,
-                        height=0,
-                        thumb_path=None,
-                        caption=(
-                            f"🧩 Parte {idx}/{total_parts} · {part_name}\n"
-                            f"📦 {human_bytes(chunk_len)} · SHA-256: {part_sha}"
-                        ),
-                        send_as_doc=True,
-                        cancel_event=job.cancel_event,
-                        on_progress=_up_progress,
-                        workers=self.config.fast_transfer_workers,
-                    )
+                    try:
+                        last_raw_msg = await fast_send_video_or_doc(
+                            client=self.client,
+                            chat_id=last_raw_chat_id,
+                            file_path=part_path,
+                            duration=0,
+                            width=0,
+                            height=0,
+                            thumb_path=None,
+                            caption=(
+                                f"🧩 Parte {idx}/{total_parts} · {part_name}\n"
+                                f"📦 {human_bytes(chunk_len)} · SHA-256: {part_sha}"
+                            ),
+                            send_as_doc=True,
+                            cancel_event=job.cancel_event,
+                            on_progress=_up_progress,
+                            workers=self.config.fast_transfer_workers,
+                        )
+                    except JobCancelledError:
+                        raise
+                    except Exception as exc:
+                        if not is_ext_ch:
+                            raise
+                        logger.warning("Fallo enviando parte raw al canal %s (%s); usando DM.", last_raw_chat_id, exc)
+                        is_ext_ch = False
+                        last_raw_chat_id = job.chat_id
+                        fallback_note = "\n⚠️ *No pude publicar en tu canal; enviado aquí.*"
+                        last_raw_msg = await fast_send_video_or_doc(
+                            client=self.client,
+                            chat_id=job.chat_id,
+                            file_path=part_path,
+                            duration=0,
+                            width=0,
+                            height=0,
+                            thumb_path=None,
+                            caption=(
+                                f"🧩 Parte {idx}/{total_parts} · {part_name}\n"
+                                f"📦 {human_bytes(chunk_len)} · SHA-256: {part_sha}"
+                            ),
+                            send_as_doc=True,
+                            cancel_event=job.cancel_event,
+                            on_progress=_up_progress,
+                            workers=self.config.fast_transfer_workers,
+                        )
                 total_verified_bytes += chunk_len
             finally:
                 with contextlib.suppress(OSError):
@@ -2172,6 +2275,7 @@ class QueueManager:
                     txt_path.unlink(missing_ok=True)
             return
 
+        dest_line = self._channel_delivery_line(is_ext_ch, last_raw_chat_id, target_title, last_raw_msg)
         await self.client.send_message(
             job.chat_id,
             f"🧩 **Entrega en `{total_parts}` Partes Telegram Completada**\n"
@@ -2180,9 +2284,11 @@ class QueueManager:
             f"├ **Peso total:** `{human_bytes(input_size)}` · **Partes:** `{total_parts}` (`≤ 1.85 GiB` c/u)\n"
             f"├ **SHA-256 Global:** `{global_sha}`\n"
             f"├ **Limpieza:** `{clean_note}`\n"
+            f"{dest_line}"
             f"{usage_line}"
             f"├ **Tiempo total:** `{human_duration(elapsed_total)}`\n"
-            f"└ **Unir y verificar:** `7-Zip` / `WinRAR` o `cat \"{orig_name}\".* > \"{orig_name}\"`",
+            f"└ **Unir y verificar:** `7-Zip` / `WinRAR` o `cat \"{orig_name}\".* > \"{orig_name}\"`{fallback_note}",
+            disable_web_page_preview=True,
         )
 
     async def _deliver_via_premium_account(
@@ -2287,15 +2393,33 @@ class QueueManager:
             workers=self.config.fast_transfer_workers,
         )
 
+        target_chat_id, target_title, is_ext_ch = await self._resolve_delivery_target(job)
         if dump_chat_id != 0:
-            await self.client.copy_message(
-                chat_id=job.chat_id,
-                from_chat_id=dump_chat_id,
-                message_id=sent_msg.id,
-            )
+            copied_msg: Any = None
+            fallback_note = ""
+            try:
+                copied_msg = await self.client.copy_message(
+                    chat_id=target_chat_id,
+                    from_chat_id=dump_chat_id,
+                    message_id=sent_msg.id,
+                )
+            except Exception as exc:
+                if not is_ext_ch:
+                    raise
+                logger.warning("Fallo copiando Premium al canal destino %s (%s); usando DM.", target_chat_id, exc)
+                is_ext_ch = False
+                target_chat_id = job.chat_id
+                fallback_note = "\n⚠️ *No pude publicar en tu canal; enviado aquí.*"
+                copied_msg = await self.client.copy_message(
+                    chat_id=job.chat_id,
+                    from_chat_id=dump_chat_id,
+                    message_id=sent_msg.id,
+                )
             with contextlib.suppress(Exception):
                 await job.status_message.delete()
-            await self.client.send_message(job.chat_id, summary_msg)
+            dest_line = self._channel_delivery_line(is_ext_ch, target_chat_id, target_title, copied_msg)
+            final_summary = self._inject_channel_line(summary_msg, dest_line) + fallback_note
+            await self.client.send_message(job.chat_id, final_summary, disable_web_page_preview=True)
         else:
             await updater.update(
                 f"⭐ **Enviado a Mensajes Guardados**\n\n{summary_msg}",
@@ -2546,7 +2670,7 @@ class QueueManager:
                 cached = self._session_cache.get(job.session_id)
                 if cached is not None and cached.exists() and cached.stat().st_size > 0:
                     self._session_cache_ts[job.session_id] = time.time()
-                    logger.info("Reutilizando video desde caché de sesión %s: %s", job.session_id, cached.name)
+                    logger.debug("Reutilizando video desde caché de sesión %s: %s", job.session_id, cached.name)
                     await updater.update(
                         f"⚡ **Video Listo en Caché Local**\n"
                         f"`{DIVIDER}`\n"
@@ -2856,27 +2980,100 @@ class QueueManager:
             )
 
         send_as_doc = job.options.send_as_document or output_path.suffix.lower() == ".mkv"
-        await fast_send_video_or_doc(
-            client=self.client,
-            chat_id=job.chat_id,
-            file_path=output_path,
-            duration=int(round(out_media.duration)),
-            width=out_media.width,
-            height=out_media.height,
-            thumb_path=thumb_path,
-            caption=video_caption,
-            send_as_doc=send_as_doc,
-            cancel_event=job.cancel_event,
-            on_progress=_up_progress,
-            workers=self.config.fast_transfer_workers,
-        )
+        target_chat_id, target_title, is_ext_ch = await self._resolve_delivery_target(job)
+        fallback_note = ""
+        try:
+            sent_msg = await fast_send_video_or_doc(
+                client=self.client,
+                chat_id=target_chat_id,
+                file_path=output_path,
+                duration=int(round(out_media.duration)),
+                width=out_media.width,
+                height=out_media.height,
+                thumb_path=thumb_path,
+                caption=video_caption,
+                send_as_doc=send_as_doc,
+                cancel_event=job.cancel_event,
+                on_progress=_up_progress,
+                workers=self.config.fast_transfer_workers,
+            )
+        except JobCancelledError:
+            raise
+        except Exception as exc:
+            if not is_ext_ch:
+                raise
+            logger.warning(
+                "No se pudo enviar resultado al canal destino %s (%s); reenviando al chat privado.",
+                target_chat_id,
+                exc,
+            )
+            is_ext_ch = False
+            target_chat_id = job.chat_id
+            fallback_note = "\n⚠️ *No pude publicar en tu canal configurado; lo envié aquí.*"
+            sent_msg = await fast_send_video_or_doc(
+                client=self.client,
+                chat_id=job.chat_id,
+                file_path=output_path,
+                duration=int(round(out_media.duration)),
+                width=out_media.width,
+                height=out_media.height,
+                thumb_path=thumb_path,
+                caption=video_caption,
+                send_as_doc=send_as_doc,
+                cancel_event=job.cancel_event,
+                on_progress=_up_progress,
+                workers=self.config.fast_transfer_workers,
+            )
 
         if record_stats:
             await self.db.record_job_completion(input_size, output_size, delivered_via_link=False)
         with contextlib.suppress(Exception):
             await job.status_message.delete()
+        dest_line = self._channel_delivery_line(is_ext_ch, target_chat_id, target_title, sent_msg)
+        final_summary = self._inject_channel_line(summary_msg, dest_line) + fallback_note
         with contextlib.suppress(Exception):
-            await self.client.send_message(job.chat_id, summary_msg)
+            await self.client.send_message(
+                job.chat_id,
+                final_summary,
+                disable_web_page_preview=True,
+            )
+
+    async def _resolve_delivery_target(self, job: CompressionJob) -> tuple[int, str, bool]:
+        """Devuelve (target_chat_id, channel_title, is_external_channel) respetando muestras 15s en DM."""
+        if job.options.sample_duration:
+            return job.chat_id, "", False
+        out_ch_id, out_title = await self.db.get_output_channel(job.user_id)
+        if out_ch_id is not None and out_ch_id != 0 and out_ch_id != job.chat_id:
+            return out_ch_id, (out_title or str(out_ch_id)), True
+        return job.chat_id, "", False
+
+    @staticmethod
+    def _channel_delivery_line(
+        is_external: bool,
+        target_chat_id: int,
+        target_title: str,
+        sent_msg: Any,
+    ) -> str:
+        if not is_external:
+            return ""
+        post_link = getattr(sent_msg, "link", None) or ""
+        if not post_link:
+            msg_id = getattr(sent_msg, "id", None)
+            ch_str = str(target_chat_id)
+            if msg_id and ch_str.startswith("-100"):
+                post_link = f"https://t.me/c/{ch_str[4:]}/{int(msg_id)}"
+        safe_title = (target_title or str(target_chat_id)).replace("`", "")[:48]
+        if post_link:
+            return f"├ **Canal destino:** `{safe_title}` · [Ver archivo]({post_link})\n"
+        return f"├ **Canal destino:** `{safe_title}`\n"
+
+    @staticmethod
+    def _inject_channel_line(summary_msg: str, dest_line: str) -> str:
+        if not dest_line:
+            return summary_msg
+        if "\n└ " in summary_msg:
+            return summary_msg.replace("\n└ ", f"\n{dest_line}└ ", 1)
+        return f"{summary_msg}\n{dest_line.rstrip()}"
 
     async def _deliver_via_link(
         self,

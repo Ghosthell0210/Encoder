@@ -149,7 +149,7 @@ _MTPROTO_WAIT_RE = re.compile(r"Waiting for (\d+) seconds before continuing", re
 
 
 def _is_benign_runtime_warning(source: str, levelno: int, message: str) -> bool:
-    """Filtra micro-esperas defensivas normales de Hydrogram MTProto (<=10s)."""
+    """Filtra micro-esperas defensivas normales de Hydrogram MTProto (<=10s) y avisos benignos de yt-dlp."""
     if levelno >= logging.ERROR:
         return False
     m = _MTPROTO_WAIT_RE.search(message)
@@ -159,8 +159,15 @@ def _is_benign_runtime_warning(source: str, levelno: int, message: str) -> bool:
                 return True
         except ValueError:
             pass
-    if "hydrogram.session" in source.lower() and "waiting for" in message.lower() and "second" in message.lower():
+    low_src = source.lower()
+    low_msg = message.lower()
+    if "hydrogram.session" in low_src and "waiting for" in low_msg and "second" in low_msg:
         return True
+    if "falling back on generic information extractor" in low_msg:
+        return True
+    if "core.uploader" in low_src and "yt-dlp probe avisos" in low_msg:
+        if "extracting url" in low_msg or "downloading webpage" in low_msg:
+            return True
     return False
 
 

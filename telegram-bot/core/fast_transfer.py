@@ -188,7 +188,7 @@ async def fast_download_media(
 
         t0 = time.monotonic()
         sessions = await _open_media_pool(client, dc_id, conn_count)
-        logger.info(
+        logger.debug(
             "Descarga paralela MTProto iniciada: %d conexiones × %d en vuelo en DC%d (%d bloques de 1 MiB)",
             len(sessions),
             in_flight_per_conn,
@@ -343,7 +343,7 @@ async def _fast_upload_big_file(
 
     t0 = time.monotonic()
     sessions = await _open_media_pool(client, main_dc, conn_count)
-    logger.info(
+    logger.debug(
         "Subida paralela MTProto iniciada: %d conexiones × %d en vuelo en DC%d (%d partes de 512 KiB)",
         len(sessions),
         in_flight_per_conn,

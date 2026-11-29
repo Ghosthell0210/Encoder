@@ -78,6 +78,8 @@ class UserRecord:
     default_options_json: str | None = None
     watermark_text: str = ""
     watermark_pos: str = "br"
+    output_channel_id: int | None = None
+    output_channel_title: str = ""
 
 
 @dataclass(slots=True)
@@ -178,7 +180,9 @@ class Database:
                 auto_mode INTEGER NOT NULL DEFAULT 0,
                 default_options_json TEXT,
                 watermark_text TEXT NOT NULL DEFAULT '',
-                watermark_pos TEXT NOT NULL DEFAULT 'br'
+                watermark_pos TEXT NOT NULL DEFAULT 'br',
+                output_channel_id INTEGER,
+                output_channel_title TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS settings (
@@ -290,6 +294,8 @@ class Database:
             "default_options_json": "ALTER TABLE users ADD COLUMN default_options_json TEXT;",
             "watermark_text": "ALTER TABLE users ADD COLUMN watermark_text TEXT NOT NULL DEFAULT '';",
             "watermark_pos": "ALTER TABLE users ADD COLUMN watermark_pos TEXT NOT NULL DEFAULT 'br';",
+            "output_channel_id": "ALTER TABLE users ADD COLUMN output_channel_id INTEGER;",
+            "output_channel_title": "ALTER TABLE users ADD COLUMN output_channel_title TEXT NOT NULL DEFAULT '';",
         }
         for col, sql in migrations.items():
             if col not in existing:
@@ -369,7 +375,8 @@ class Database:
             """
             SELECT user_id, username, added_by, added_at,
                    custom_thumb_file_id, send_as_document,
-                   auto_mode, default_options_json, watermark_text, watermark_pos
+                   auto_mode, default_options_json, watermark_text, watermark_pos,
+                   output_channel_id, output_channel_title
             FROM users
             ORDER BY added_at ASC;
             """
@@ -387,6 +394,8 @@ class Database:
                     default_options_json=r["default_options_json"],
                     watermark_text=str(r["watermark_text"] or ""),
                     watermark_pos=str(r["watermark_pos"] or "br"),
+                    output_channel_id=int(r["output_channel_id"]) if r["output_channel_id"] is not None else None,
+                    output_channel_title=str(r["output_channel_title"] or ""),
                 )
                 for r in rows
             ]
@@ -396,7 +405,8 @@ class Database:
             """
             SELECT user_id, username, added_by, added_at,
                    custom_thumb_file_id, send_as_document,
-                   auto_mode, default_options_json, watermark_text, watermark_pos
+                   auto_mode, default_options_json, watermark_text, watermark_pos,
+                   output_channel_id, output_channel_title
             FROM users WHERE user_id = ?;
             """,
             (user_id,),
@@ -415,6 +425,8 @@ class Database:
                 default_options_json=r["default_options_json"],
                 watermark_text=str(r["watermark_text"] or ""),
                 watermark_pos=str(r["watermark_pos"] or "br"),
+                output_channel_id=int(r["output_channel_id"]) if r["output_channel_id"] is not None else None,
+                output_channel_title=str(r["output_channel_title"] or ""),
             )
 
     async def ensure_user_profile(self, user_id: int, username: str = "") -> None:
@@ -507,6 +519,35 @@ class Database:
                 (text.strip()[:48], user_id),
             )
         await self.conn.commit()
+
+    async def set_output_channel(
+        self,
+        user_id: int,
+        channel_id: int | None,
+        channel_title: str = "",
+    ) -> None:
+        await self.ensure_user_profile(user_id)
+        if channel_id is None or channel_id == 0:
+            await self.conn.execute(
+                "UPDATE users SET output_channel_id = NULL, output_channel_title = '' WHERE user_id = ?;",
+                (user_id,),
+            )
+        else:
+            await self.conn.execute(
+                "UPDATE users SET output_channel_id = ?, output_channel_title = ? WHERE user_id = ?;",
+                (int(channel_id), channel_title.strip()[:80], user_id),
+            )
+        await self.conn.commit()
+
+    async def get_output_channel(self, user_id: int) -> tuple[int | None, str]:
+        async with self.conn.execute(
+            "SELECT output_channel_id, output_channel_title FROM users WHERE user_id = ?;",
+            (user_id,),
+        ) as cursor:
+            row = await cursor.fetchone()
+            if not row or row["output_channel_id"] is None:
+                return None, ""
+            return int(row["output_channel_id"]), str(row["output_channel_title"] or "")
 
     # ── Estadísticas acumuladas ───────────────────────────────────────────────
 

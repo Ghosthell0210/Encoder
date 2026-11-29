@@ -43,7 +43,7 @@ class LiveChannelMonitor:
             return
         self._running = True
         self._task = asyncio.create_task(self._poll_loop())
-        logger.info(
+        logger.debug(
             "Monitor de canales en vivo iniciado (intervalo=%ss).",
             self.config.live_monitor_interval_sec,
         )

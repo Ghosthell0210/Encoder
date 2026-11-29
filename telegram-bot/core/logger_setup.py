@@ -64,8 +64,20 @@ def setup_logging(log_file: Path) -> Path:
     root.addHandler(stream_handler)
     root.addHandler(file_handler)
 
-    # Reducir ruido innecesario de librerías HTTP/SQLite
-    logging.getLogger("aiosqlite").setLevel(logging.WARNING)
+    # Reducir ruido rutinario de sesiones MTProto y clientes auxiliares (solo conservar WARNING/ERROR)
+    for noisy_logger in (
+        "hydrogram",
+        "hydrogram.session",
+        "hydrogram.session.session",
+        "hydrogram.connection",
+        "hydrogram.connection.connection",
+        "aiosqlite",
+        "aiohttp.access",
+        "httpx",
+        "httpcore",
+        "urllib3",
+    ):
+        logging.getLogger(noisy_logger).setLevel(logging.WARNING)
     return log_file
 
 

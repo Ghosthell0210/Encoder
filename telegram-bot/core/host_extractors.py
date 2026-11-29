@@ -1323,7 +1323,7 @@ async def resolve_host_download(
     if host_kind is None:
         return None
 
-    logger.info("Resolviendo enlace de servidor '%s': %s", host_kind, url[:100])
+    logger.debug("Resolviendo enlace de servidor '%s': %s", host_kind, url[:100])
     if host_kind == "mediafire":
         return await _resolve_mediafire(url, validate_url)
     if host_kind == "pixeldrain":

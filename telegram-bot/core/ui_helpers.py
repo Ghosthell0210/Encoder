@@ -114,9 +114,10 @@ def build_start_keyboard(
         ],
         [
             InlineKeyboardButton("📂 Archivos (/ls)", callback_data="home:ls"),
-            InlineKeyboardButton("📡 Canales", callback_data="home:canales"),
+            InlineKeyboardButton("📡 Directos", callback_data="home:canales"),
         ],
         [
+            InlineKeyboardButton("📤 Canal Salida", callback_data="home:outchan"),
             InlineKeyboardButton("📖 Comandos", callback_data="home:help"),
         ],
     ]
@@ -1341,6 +1342,79 @@ def build_web_capture_keyboard(
         )
 
     rows.append([InlineKeyboardButton("✖ Cancelar", callback_data=f"webcap:{tok}:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_series_seasons_keyboard(
+    tok: str,
+    seasons: list[tuple[int, str]],
+    selected_height: int | None,
+    mode_compress: bool,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    q_btns: list[InlineKeyboardButton] = [
+        InlineKeyboardButton(
+            f"{'✓ ' if selected_height is None else ''}✨ Mejor auto",
+            callback_data=f"serpick:{tok}:res:auto",
+        )
+    ]
+    for h_val in (1080, 720, 480):
+        mark = "✓ " if selected_height == h_val else ""
+        q_btns.append(
+            InlineKeyboardButton(
+                f"{mark}{h_val}p",
+                callback_data=f"serpick:{tok}:res:{h_val}",
+            )
+        )
+    rows.append(q_btns[:2])
+    rows.append(q_btns[2:])
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                f"{'✓ ' if not mode_compress else ''}⬇️ Solo Descargar",
+                callback_data=f"serpick:{tok}:mode:leech",
+            ),
+            InlineKeyboardButton(
+                f"{'✓ ' if mode_compress else ''}🎬 Comprimir",
+                callback_data=f"serpick:{tok}:mode:compress",
+            ),
+        ]
+    )
+
+    s_btns: list[InlineKeyboardButton] = []
+    for idx, (s_num, s_label) in enumerate(seasons[:20]):
+        short = s_label if len(s_label) <= 22 else f"Temporada {s_num}"
+        s_btns.append(
+            InlineKeyboardButton(
+                f"📂 {short}",
+                callback_data=f"serpick:{tok}:season:{idx}",
+            )
+        )
+    for i in range(0, len(s_btns), 2):
+        rows.append(s_btns[i : i + 2])
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                f"📚 Descargar todas las temporadas ({len(seasons)})",
+                callback_data=f"serpick:{tok}:all",
+            )
+        ]
+    )
+    rows.append([InlineKeyboardButton("✖ Cancelar", callback_data=f"serpick:{tok}:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_output_channel_keyboard(has_channel: bool) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton("⚙️ Configurar / Cambiar Canal", callback_data="outchan:set")]
+    ]
+    if has_channel:
+        rows.append(
+            [InlineKeyboardButton("🏠 Volver al Chat del Bot (Desactivar)", callback_data="outchan:clear")]
+        )
+    rows.append([InlineKeyboardButton("⬅ Menú Principal", callback_data="home:main")])
     return InlineKeyboardMarkup(rows)
 
 

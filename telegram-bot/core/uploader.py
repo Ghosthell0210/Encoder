@@ -153,7 +153,7 @@ class DirectLinkStore:
         )
         await site.start()
         self._cleanup_task = asyncio.create_task(self._cleanup_loop())
-        logger.info(
+        logger.debug(
             "Ruta de enlaces directos temporales activa en %s:%s (sin web UI).",
             self.config.direct_link_host,
             self.config.direct_link_port,
@@ -661,7 +661,19 @@ async def probe_url_info(url: str, gofile_token: str = "") -> UrlProbeInfo:
         raise RuntimeError(f"No se pudo analizar el enlace: {err_msg or f'código {rc}'}")
 
     if stderr_txt:
-        logger.warning("yt-dlp probe avisos para %s: %s", safe_url, stderr_txt[:500])
+        actionable_lines = [
+            ln.strip()
+            for ln in stderr_txt.splitlines()
+            if ln.strip()
+            and "falling back on generic information extractor" not in ln.lower()
+            and not ln.strip().lower().startswith(("[generic]", "[info]"))
+        ]
+        if actionable_lines:
+            logger.warning(
+                "yt-dlp probe avisos para %s: %s",
+                safe_url,
+                " | ".join(actionable_lines)[:500],
+            )
 
     raw_json = stdout.decode("utf-8", errors="replace").strip()
     try:
@@ -848,7 +860,7 @@ async def probe_url_info(url: str, gofile_token: str = "") -> UrlProbeInfo:
         f"{o.label}:{(o.est_bytes // (1024 * 1024)) if o.est_bytes else '?'}MiB({'~' if o.is_approx else '='})"
         for o in formats_sorted[:5]
     )
-    logger.info(
+    logger.debug(
         "URL probe OK (%s) | dur=%ss | formatos=%d/%d | audios=%d | subs=%d | %s",
         safe_url[:80],
         int(duration) if duration else "?",

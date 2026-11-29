@@ -70,7 +70,11 @@ _EXPLICIT_EPISODE_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _SERIES_OVERVIEW_PATH_RE = re.compile(
-    r"/(?:anime|serie|series|donghua|show|title|pelicula|dorama|kdrama)/",
+    r"/(?:anime|serie|series|donghua|season|seasons|temporada|show|title|pelicula|dorama|kdrama)/",
+    re.IGNORECASE,
+)
+_SEASON_PATH_RE = re.compile(
+    r"/(?:season|seasons|temporada)(?:/|$)",
     re.IGNORECASE,
 )
 
@@ -96,11 +100,21 @@ class SeriesEpisodeMeta:
 
 
 @dataclass(slots=True)
+class DetectedSeason:
+    number: int
+    title: str
+    url: str
+    chapters: list["DetectedChapter"] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class WebPageContext:
     page_url: str
     title: str
     chapters: list["DetectedChapter"]
     series_meta: SeriesEpisodeMeta | None = None
+    seasons: list[DetectedSeason] = field(default_factory=list)
+    season_url: str = ""
 
 
 @dataclass(slots=True)
@@ -129,6 +143,7 @@ class DetectedChapter:
     title: str
     url: str
     is_current: bool = False
+    season: int = 1
 
 
 @dataclass(slots=True)
@@ -235,6 +250,14 @@ def _split_series_and_season(raw_series: str) -> tuple[str, int]:
                 flags=re.IGNORECASE,
             ).strip(" -|_:")
             return s, season
+
+    m_sep_trail = re.search(r"\s+[-–—:]\s*(\d{1,2})$", s)
+    if m_sep_trail:
+        val = int(m_sep_trail.group(1))
+        if 1 <= val <= 30:
+            prefix = s[: m_sep_trail.start()].strip(" -|_:")
+            if len(prefix) >= 3:
+                return prefix, val
 
     m_trail = re.search(r"\s+(\d{1,2})$", s)
     if m_trail:
@@ -559,18 +582,151 @@ def _series_match_tokens(url: str, title: str) -> list[str]:
     return tokens
 
 
+def _extract_season_number(url: str, text: str = "") -> int:
+    clean_text = _clean_html_title_candidate(text)
+    if clean_text:
+        m_txt = re.search(
+            r"(?:temporada|temp\.?|season|parte|cour)\s*[-_.:#]?\s*(\d{1,2})\b",
+            clean_text,
+            re.IGNORECASE,
+        )
+        if m_txt:
+            return max(1, min(30, int(m_txt.group(1))))
+        _, txt_season = _split_series_and_season(clean_text)
+        if txt_season > 1:
+            return txt_season
+        m_end1 = re.search(r"(?:-|temporada|season)\s*1\s*$", clean_text, re.IGNORECASE)
+        if m_end1:
+            return 1
+
+    segs = [s for s in urlparse(url or "").path.split("/") if s]
+    slug = re.sub(r"\.[a-z0-9]{2,5}$", "", segs[-1], flags=re.IGNORECASE) if segs else ""
+    if slug:
+        m_slug = re.search(r"(?:^|[-_])(?:temporada|temp|season|s)?[-_]?(\d{1,2})$", slug, re.IGNORECASE)
+        if m_slug:
+            val = int(m_slug.group(1))
+            if 1 <= val <= 30:
+                return val
+    return 1
+
+
+def detect_seasons_from_candidates(
+    current_url: str,
+    current_title: str,
+    candidates: list[tuple[str, str]],
+) -> list[DetectedSeason]:
+    """Detecta enlaces a temporadas (/season/...) ordenados ascendentemente (T1, T2...)."""
+    cur_norm = _normalize_page_url(current_url)
+    cur_parsed = urlparse(cur_norm)
+    cur_host = cur_parsed.netloc.lower()
+    series_tokens = _series_match_tokens(cur_norm, current_title)
+
+    by_norm: dict[str, tuple[int, str, str, bool]] = {}
+    for raw_href, raw_text in candidates:
+        href = (raw_href or "").strip()
+        if not href or href.startswith(("javascript:", "mailto:", "#")):
+            continue
+        abs_url = urljoin(current_url, href)
+        parsed = urlparse(abs_url)
+        if parsed.scheme.lower() not in {"http", "https"}:
+            continue
+        if parsed.netloc.lower() != cur_host:
+            continue
+        if _EXPLICIT_EPISODE_PATH_RE.search(abs_url) or not _SEASON_PATH_RE.search(parsed.path):
+            continue
+
+        norm = _normalize_page_url(abs_url)
+        segs = [s for s in parsed.path.split("/") if s]
+        if len(segs) < 2:
+            continue
+        clean_text = re.sub(r"\s+", " ", (raw_text or "")).strip()
+        norm_lower = norm.lower()
+        matches_series = bool(
+            (series_tokens and all(tok in norm_lower for tok in series_tokens[:2]))
+            or (series_tokens and len(series_tokens[0]) >= 5 and series_tokens[0] in norm_lower)
+        )
+        s_num = _extract_season_number(abs_url, clean_text)
+        label = clean_text or _humanize_slug_phrase(segs[-1]) or f"Temporada {s_num}"
+        prev = by_norm.get(norm)
+        if prev is None or (len(label) > len(prev[1]) and "temporada" not in prev[1].lower()):
+            by_norm[norm] = (s_num, label[:72], abs_url, matches_series)
+
+    items = list(by_norm.values())
+    if any(item[3] for item in items):
+        items = [item for item in items if item[3]]
+
+    seasons = [
+        DetectedSeason(number=s_num, title=label, url=abs_url)
+        for s_num, label, abs_url, _ in items
+    ]
+    seasons.sort(key=lambda s: (s.number, s.url))
+    return seasons
+
+
+def detect_parent_season_url(
+    current_url: str,
+    current_title: str,
+    candidates: list[tuple[str, str]],
+) -> str:
+    """Desde una página /episode/..., localiza el enlace más preciso hacia su /season/... padre."""
+    cur_norm = _normalize_page_url(current_url)
+    cur_parsed = urlparse(cur_norm)
+    cur_host = cur_parsed.netloc.lower()
+    ep_base_slug = _url_slug_prefix(cur_norm).rstrip("/").rsplit("/", 1)[-1].lower()
+    series_tokens = _series_match_tokens(cur_norm, current_title)
+
+    best_url = ""
+    best_score = 0
+    for raw_href, raw_text in candidates:
+        href = (raw_href or "").strip()
+        if not href or href.startswith(("javascript:", "mailto:", "#")):
+            continue
+        abs_url = urljoin(current_url, href)
+        parsed = urlparse(abs_url)
+        if parsed.scheme.lower() not in {"http", "https"} or parsed.netloc.lower() != cur_host:
+            continue
+        if _EXPLICIT_EPISODE_PATH_RE.search(abs_url) or not _SEASON_PATH_RE.search(parsed.path):
+            continue
+        segs = [s for s in parsed.path.split("/") if s]
+        if len(segs) < 2:
+            continue
+        cand_slug = re.sub(r"\.[a-z0-9]{2,5}$", "", segs[-1], flags=re.IGNORECASE).lower()
+        score = 0
+        if ep_base_slug and cand_slug == ep_base_slug:
+            score += 100
+        elif ep_base_slug and (cand_slug in ep_base_slug or ep_base_slug in cand_slug):
+            score += 40
+        norm_lower = _normalize_page_url(abs_url).lower()
+        for tok in series_tokens[:3]:
+            if tok in norm_lower:
+                score += 15
+        if raw_text and "temporada" in raw_text.lower():
+            score += 2
+        if score > best_score:
+            best_score = score
+            best_url = abs_url
+    return best_url if best_score >= 15 else ""
+
+
 def detect_chapters_from_candidates(
     current_url: str,
     current_title: str,
     candidates: list[tuple[str, str]],
+    default_season: int | None = None,
 ) -> list[DetectedChapter]:
-    """Detecta lista ordenada de capítulos hermanos (`Cap 1, 2, 3...`) desde enlaces DOM."""
+    """Detecta lista ordenada ascendentemente de capítulos hermanos (`Cap 1, 2, 3...`) desde enlaces DOM."""
     cur_norm = _normalize_page_url(current_url)
     cur_parsed = urlparse(cur_norm)
     cur_host = cur_parsed.netloc.lower()
     cur_is_index = _is_series_index_url(cur_norm)
     cur_prefix = "" if cur_is_index else _url_slug_prefix(cur_norm)
     cur_num = None if cur_is_index else _extract_episode_number(cur_norm, current_title, allow_bare_trailing=True)
+    cur_meta = extract_series_episode_meta(cur_norm, current_title)
+    base_season = (
+        default_season
+        if default_season and default_season > 0
+        else (cur_meta.season if cur_meta else _extract_season_number(cur_norm, current_title))
+    )
     series_tokens = _series_match_tokens(cur_norm, current_title)
 
     by_norm: dict[str, DetectedChapter] = {}
@@ -580,6 +736,7 @@ def detect_chapters_from_candidates(
             title=(current_title or f"Capítulo {cur_num}").strip()[:80],
             url=current_url,
             is_current=True,
+            season=base_season,
         )
 
     prefix_counts: dict[str, int] = {}
@@ -632,6 +789,8 @@ def detect_chapters_from_candidates(
     for norm, abs_url, ep_num, clean_text, _ in filtered:
         label = clean_text or f"Capítulo {ep_num}"
         is_cur = norm == cur_norm
+        ch_meta = extract_series_episode_meta(abs_url, label, fallback_season=base_season)
+        ch_season = ch_meta.season if ch_meta and ch_meta.season > 0 else base_season
         prev = by_norm.get(norm)
         if prev is None or (len(label) > len(prev.title) and "cap" not in prev.title.lower()):
             by_norm[norm] = DetectedChapter(
@@ -639,11 +798,12 @@ def detect_chapters_from_candidates(
                 title=label[:80],
                 url=abs_url,
                 is_current=is_cur or (prev.is_current if prev else False),
+                season=ch_season,
             )
 
     chapters = sorted(
         by_norm.values(),
-        key=lambda c: (c.number if c.number is not None else 999999, c.url),
+        key=lambda c: (c.season, c.number if c.number is not None else 999999, c.url),
     )
     if len(chapters) <= 1:
         return chapters
@@ -712,12 +872,12 @@ class _LightweightPageParser(HTMLParser):
             self._cur_opt_text.append(data)
 
 
-async def fetch_web_page_context(
+async def _fetch_parsed_html_page(
     url: str,
     url_validator: UrlValidator,
     timeout_sec: float = 8.0,
-) -> WebPageContext | None:
-    """Obtiene rápidamente título HTML, capítulos y metadatos de serie sin abrir Chromium."""
+    session: aiohttp.ClientSession | None = None,
+) -> tuple[str, str, str, list[tuple[str, str]]] | None:
     with contextlib.suppress(Exception):
         safe_url = await url_validator(url)
         timeout = aiohttp.ClientTimeout(total=timeout_sec, sock_connect=5.0, sock_read=6.0)
@@ -726,17 +886,28 @@ async def fetch_web_page_context(
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
         }
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            async with session.get(safe_url, allow_redirects=True) as resp:
+
+        async def _get_with(cli: aiohttp.ClientSession) -> tuple[str, str] | None:
+            async with cli.get(safe_url, headers=headers, allow_redirects=True, timeout=timeout) as resp:
                 if resp.status >= 400:
                     return None
                 ctype = (resp.headers.get("Content-Type") or "").lower()
                 if ctype and "html" not in ctype and "xml" not in ctype and "text/" not in ctype:
                     return None
-                final_url = str(resp.url)
-                await url_validator(final_url)
+                final_u = str(resp.url)
+                await url_validator(final_u)
                 raw_bytes = await resp.content.read(1_048_576)
-                html_text = raw_bytes.decode("utf-8", errors="replace")
+                return final_u, raw_bytes.decode("utf-8", errors="replace")
+
+        if session is not None:
+            fetched_page = await _get_with(session)
+        else:
+            async with aiohttp.ClientSession(timeout=timeout, headers=headers) as own_session:
+                fetched_page = await _get_with(own_session)
+
+        if fetched_page is None:
+            return None
+        final_url, html_text = fetched_page
 
         parser = _LightweightPageParser()
         with contextlib.suppress(Exception):
@@ -747,19 +918,89 @@ async def fetch_web_page_context(
             or "".join(parser.title_parts).strip()
         )
         clean_title = _clean_html_title_candidate(raw_title)
-        series_meta = extract_series_episode_meta(final_url, clean_title or raw_title)
-        chapters = detect_chapters_from_candidates(
-            final_url,
-            clean_title or raw_title,
-            parser.links[:600],
-        )
-        return WebPageContext(
-            page_url=final_url,
-            title=clean_title or (series_meta.series_name if series_meta else ""),
-            chapters=chapters,
-            series_meta=series_meta,
-        )
+        return final_url, raw_title, clean_title, parser.links[:600]
     return None
+
+
+async def fetch_season_chapters(
+    season_url: str,
+    url_validator: UrlValidator,
+    season_num: int = 1,
+    current_episode_url: str = "",
+    timeout_sec: float = 8.0,
+    session: aiohttp.ClientSession | None = None,
+) -> tuple[str, list[DetectedChapter]]:
+    """Obtiene los capítulos de una página /season/... ordenados ascendentemente."""
+    fetched = await _fetch_parsed_html_page(
+        season_url,
+        url_validator,
+        timeout_sec=timeout_sec,
+        session=session,
+    )
+    if fetched is None:
+        return "", []
+    final_url, raw_title, clean_title, links = fetched
+    eff_season = season_num if season_num > 0 else _extract_season_number(final_url, clean_title or raw_title)
+    chapters = detect_chapters_from_candidates(
+        final_url,
+        clean_title or raw_title,
+        links,
+        default_season=eff_season,
+    )
+    if current_episode_url:
+        cur_ep_norm = _normalize_page_url(current_episode_url)
+        for ch in chapters:
+            if _normalize_page_url(ch.url) == cur_ep_norm:
+                ch.is_current = True
+    return clean_title or raw_title, chapters
+
+
+async def fetch_web_page_context(
+    url: str,
+    url_validator: UrlValidator,
+    timeout_sec: float = 8.0,
+) -> WebPageContext | None:
+    """Obtiene título, temporadas, capítulos y consulta /season/ si un episodio no lista todos."""
+    fetched = await _fetch_parsed_html_page(url, url_validator, timeout_sec=timeout_sec)
+    if fetched is None:
+        return None
+    final_url, raw_title, clean_title, links = fetched
+
+    series_meta = extract_series_episode_meta(final_url, clean_title or raw_title)
+    default_season = (
+        series_meta.season
+        if series_meta and series_meta.season > 0
+        else _extract_season_number(final_url, clean_title or raw_title)
+    )
+    seasons = detect_seasons_from_candidates(final_url, clean_title or raw_title, links)
+    chapters = detect_chapters_from_candidates(
+        final_url,
+        clean_title or raw_title,
+        links,
+        default_season=default_season,
+    )
+    season_url = ""
+    if not _is_series_index_url(final_url):
+        season_url = detect_parent_season_url(final_url, clean_title or raw_title, links)
+        if season_url and len(chapters) <= 1:
+            _, parent_chapters = await fetch_season_chapters(
+                season_url=season_url,
+                url_validator=url_validator,
+                season_num=default_season,
+                current_episode_url=final_url,
+                timeout_sec=timeout_sec,
+            )
+            if len(parent_chapters) > len(chapters):
+                chapters = parent_chapters
+
+    return WebPageContext(
+        page_url=final_url,
+        title=clean_title or (series_meta.series_name if series_meta else ""),
+        chapters=chapters,
+        series_meta=series_meta,
+        seasons=seasons,
+        season_url=season_url,
+    )
 
 
 def parse_episode_range(expr: str, chapters: list[DetectedChapter]) -> list[DetectedChapter]:
