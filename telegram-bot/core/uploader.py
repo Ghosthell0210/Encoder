@@ -588,6 +588,56 @@ def _looks_like_cloudflare_block(err_text: str) -> bool:
     )
 
 
+def _looks_like_transient_or_hls_503(err_text: str) -> bool:
+    low = err_text.lower()
+    return any(
+        tok in low
+        for tok in (
+            "503",
+            "502",
+            "504",
+            "429",
+            "service unavailable",
+            "too many requests",
+            "hlsnative",
+            "m3u8 manifest",
+            "unable to download video data",
+            "timed out",
+        )
+    )
+
+
+_IMPERSONATE_HOSTS: dict[str, float] = {}
+_IMPERSONATE_HOST_TTL_SEC = 6 * 3600.0
+
+
+def _host_key(url: str) -> str:
+    return (urlparse(url).hostname or "").strip().lower()
+
+
+def _should_impersonate_host(url: str) -> bool:
+    host = _host_key(url)
+    if not host:
+        return False
+    ts = _IMPERSONATE_HOSTS.get(host)
+    if ts is None:
+        return False
+    if (time.monotonic() - ts) > _IMPERSONATE_HOST_TTL_SEC:
+        _IMPERSONATE_HOSTS.pop(host, None)
+        return False
+    return True
+
+
+def _remember_impersonate_host(url: str) -> None:
+    host = _host_key(url)
+    if not host:
+        return
+    if len(_IMPERSONATE_HOSTS) >= 256:
+        oldest_k = min(_IMPERSONATE_HOSTS, key=_IMPERSONATE_HOSTS.get)  # type: ignore[arg-type]
+        _IMPERSONATE_HOSTS.pop(oldest_k, None)
+    _IMPERSONATE_HOSTS[host] = time.monotonic()
+
+
 async def probe_url_info(url: str, gofile_token: str = "") -> UrlProbeInfo:
     """Inspecciona un enlace antes de descargarlo para conocer resoluciones y pesos disponibles."""
     safe_url = await _validate_external_url(url)
@@ -641,14 +691,17 @@ async def probe_url_info(url: str, gofile_token: str = "") -> UrlProbeInfo:
             "Verifica la salida a internet del servidor o ejecuta 'pip install yt-dlp'."
         )
 
-    rc, stdout, stderr = await _run_ytdlp_probe(base_cmd, safe_url, impersonate_chrome=False)
+    use_imp = _should_impersonate_host(safe_url) and has_curl_cffi()
+    rc, stdout, stderr = await _run_ytdlp_probe(base_cmd, safe_url, impersonate_chrome=use_imp)
     stderr_txt = stderr.decode("utf-8", errors="replace").strip()
-    if rc != 0 and _looks_like_cloudflare_block(stderr_txt):
+    if rc != 0 and not use_imp and _looks_like_cloudflare_block(stderr_txt):
         curl_ready = has_curl_cffi() or await asyncio.to_thread(ensure_curl_cffi)
         if curl_ready:
-            logger.info("Reintentando pre-análisis yt-dlp con --impersonate chrome: %s", safe_url[:80])
+            logger.debug("Reintentando pre-análisis yt-dlp con --impersonate chrome: %s", safe_url[:80])
             rc, stdout, stderr = await _run_ytdlp_probe(base_cmd, safe_url, impersonate_chrome=True)
             stderr_txt = stderr.decode("utf-8", errors="replace").strip()
+            if rc == 0:
+                _remember_impersonate_host(safe_url)
 
     if rc != 0:
         err_msg = stderr_txt[:280]
@@ -1570,11 +1623,15 @@ def _build_ytdlp_format_expr(
     max_height: int | None,
     audio_lang: str | None,
     audio_only_format: Literal["opus", "mp3"] | None,
+    *,
+    exclude_hls: bool = False,
 ) -> str:
     clean_lang = (audio_lang or "").strip()
+    proto_guard = "[protocol!^=m3u8]" if exclude_hls else ""
     no_timeline = (
         "[format_id!^=?timeline][format_id!^=?Timeline]"
         "[format_note!=?Timeline][format_note!=?timeline]"
+        f"{proto_guard}"
     )
     if audio_only_format is not None:
         if clean_lang:
@@ -1640,6 +1697,7 @@ async def _download_with_ytdlp(
             )
 
     dest_root = dest_dir.resolve()
+    use_imp = _should_impersonate_host(url) and has_curl_cffi()
     rc, output_tail, saw_max_filesize = await _exec_ytdlp_download(
         base_cmd=base_cmd,
         url=url,
@@ -1648,17 +1706,21 @@ async def _download_with_ytdlp(
         fmt_expr=fmt_expr,
         cancel_event=cancel_event,
         on_progress=on_progress,
-        impersonate_chrome=False,
+        impersonate_chrome=use_imp,
         on_stage=on_stage,
         extra_args=extra_args or None,
         custom_headers=custom_headers,
         custom_cookies=custom_cookies,
     )
     joined_tail = " ".join(output_tail[-6:])
-    if rc != 0 and _looks_like_cloudflare_block(joined_tail):
+    if rc != 0 and not use_imp and _looks_like_cloudflare_block(joined_tail):
         curl_ready = has_curl_cffi() or await asyncio.to_thread(ensure_curl_cffi)
         if curl_ready:
-            logger.info("yt-dlp recibió bloqueo 403/anti-bot; reintentando con --impersonate chrome: %s", url[:80])
+            logger.info(
+                "Dominio %s bloqueó 403; recordando --impersonate chrome para esta descarga y siguientes.",
+                _host_key(url) or url[:48],
+            )
+            use_imp = True
             rc, output_tail, saw_retry_limit = await _exec_ytdlp_download(
                 base_cmd=base_cmd,
                 url=url,
@@ -1674,6 +1736,66 @@ async def _download_with_ytdlp(
                 custom_cookies=custom_cookies,
             )
             saw_max_filesize = saw_max_filesize or saw_retry_limit
+            joined_tail = " ".join(output_tail[-6:])
+            if rc == 0:
+                _remember_impersonate_host(url)
+
+    # Recuperación automática si falla manifiesto HLS/CDN (ej. Rumble HTTP 503):
+    # 1) probar formato directo sin HLS ([protocol!^=m3u8]), 2) reintentar manifiesto con pausa si solo hay HLS.
+    if rc != 0 and _looks_like_transient_or_hls_503(joined_tail):
+        _cleanup_dir_files(dest_root)
+        await asyncio.sleep(2.5)
+        if cancel_event.is_set():
+            raise JobCancelledError("Descarga cancelada por el usuario.")
+
+        retry_imp = use_imp or has_curl_cffi()
+        direct_fmt_expr = _build_ytdlp_format_expr(
+            max_height,
+            audio_lang,
+            audio_only_format,
+            exclude_hls=True,
+        )
+        logger.warning(
+            "Error HTTP 503/HLS detectado (%s); reintentando con formato directo sin HLS...",
+            _host_key(url) or url[:48],
+        )
+        rc, output_tail, saw_retry_limit = await _exec_ytdlp_download(
+            base_cmd=base_cmd,
+            url=url,
+            dest_root=dest_root,
+            max_allowed_bytes=max_allowed_bytes,
+            fmt_expr=direct_fmt_expr,
+            cancel_event=cancel_event,
+            on_progress=on_progress,
+            impersonate_chrome=retry_imp,
+            on_stage=on_stage,
+            extra_args=extra_args or None,
+            custom_headers=custom_headers,
+            custom_cookies=custom_cookies,
+        )
+        saw_max_filesize = saw_max_filesize or saw_retry_limit
+        joined_tail = " ".join(output_tail[-6:])
+
+        if rc != 0 and "requested format is not available" in joined_tail.lower():
+            _cleanup_dir_files(dest_root)
+            await asyncio.sleep(3.5)
+            if cancel_event.is_set():
+                raise JobCancelledError("Descarga cancelada por el usuario.")
+            rc, output_tail, saw_retry_limit2 = await _exec_ytdlp_download(
+                base_cmd=base_cmd,
+                url=url,
+                dest_root=dest_root,
+                max_allowed_bytes=max_allowed_bytes,
+                fmt_expr=fmt_expr,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+                impersonate_chrome=retry_imp,
+                on_stage=on_stage,
+                extra_args=extra_args or None,
+                custom_headers=custom_headers,
+                custom_cookies=custom_cookies,
+            )
+            saw_max_filesize = saw_max_filesize or saw_retry_limit2
             joined_tail = " ".join(output_tail[-6:])
 
     if rc != 0:

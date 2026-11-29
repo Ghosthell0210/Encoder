@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import inspect
 import logging
 import sys
 import tempfile
@@ -69,6 +70,31 @@ def _install_stubs() -> None:
     if "hydrogram" not in sys.modules and importlib.util.find_spec("hydrogram") is None:
         hydro_mod = types.ModuleType("hydrogram")
         hydro_mod.Client = object  # type: ignore[attr-defined]
+        class _DummyFilter:
+            def __call__(self, *args, **kwargs):
+                return self
+
+            def __and__(self, other):
+                return self
+
+            def __rand__(self, other):
+                return self
+
+            def __or__(self, other):
+                return self
+
+            def __ror__(self, other):
+                return self
+
+            def __invert__(self):
+                return self
+
+        class _FiltersModule(types.ModuleType):
+            def __getattr__(self, name: str):
+                return _DummyFilter()
+
+        filters_mod = _FiltersModule("hydrogram.filters")
+        hydro_mod.filters = filters_mod  # type: ignore[attr-defined]
 
         types_mod = types.ModuleType("hydrogram.types")
 
@@ -90,7 +116,9 @@ def _install_stubs() -> None:
         types_mod.InlineKeyboardButton = _InlineKeyboardButton  # type: ignore[attr-defined]
         types_mod.InlineKeyboardMarkup = _InlineKeyboardMarkup  # type: ignore[attr-defined]
         types_mod.InputMediaPhoto = _InputMediaPhoto  # type: ignore[attr-defined]
+        types_mod.CallbackQuery = object  # type: ignore[attr-defined]
         types_mod.Message = object  # type: ignore[attr-defined]
+        types_mod.User = object  # type: ignore[attr-defined]
 
         errors_mod = types.ModuleType("hydrogram.errors")
         errors_mod.MessageNotModified = type("MessageNotModified", (Exception,), {})  # type: ignore[attr-defined]
@@ -138,6 +166,7 @@ def _install_stubs() -> None:
         session_mod.Session = object  # type: ignore[attr-defined]
 
         sys.modules["hydrogram"] = hydro_mod
+        sys.modules["hydrogram.filters"] = filters_mod
         sys.modules["hydrogram.types"] = types_mod
         sys.modules["hydrogram.errors"] = errors_mod
         sys.modules["hydrogram.raw"] = raw_mod
@@ -153,9 +182,10 @@ def _install_stubs() -> None:
 _install_stubs()
 
 from config import BotConfig  # noqa: E402
-from core import job_log_capture, logger_setup, queue_manager, ui_helpers, web_sniffer  # noqa: E402
+from core import job_log_capture, logger_setup, queue_manager, ui_helpers, uploader, web_sniffer  # noqa: E402
 from core.ffmpeg_engine import CompressionOptions  # noqa: E402
 from core.media_probe import MediaInfo  # noqa: E402
+from handlers import user_handlers  # noqa: E402
 
 
 async def _identity_validator(u: str) -> str:
@@ -520,6 +550,335 @@ class TestOutputChannelRouting(unittest.IsolatedAsyncioTestCase):
         cbs_set = [btn.callback_data for row in kb_set.inline_keyboard for btn in row]
         self.assertIn("outchan:set", cbs_set)
         self.assertIn("outchan:clear", cbs_set)
+
+
+class TestBatchAndDownloadOptimizations(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        uploader._IMPERSONATE_HOSTS.clear()
+
+    def tearDown(self) -> None:
+        uploader._IMPERSONATE_HOSTS.clear()
+
+    async def test_impersonate_domain_remembered_between_probe_and_download(self) -> None:
+        probe_calls: list[bool] = []
+        dl_calls: list[bool] = []
+
+        async def _fake_probe(base_cmd, url: str, impersonate_chrome: bool = False):
+            probe_calls.append(impersonate_chrome)
+            if not impersonate_chrome:
+                return 1, b"", b"HTTP Error 403: Forbidden"
+            return 0, b'{"title": "Alquimia Suprema - 2 Episodio x1", "formats": [{"format_id": "mp4", "vcodec": "h264", "acodec": "aac", "height": 1080, "url": "https://cdn.example/v.mp4"}]}', b""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest_dir = Path(tmp)
+            out_file = dest_dir / "ep1.mp4"
+
+            async def _fake_dl(**kwargs):
+                dl_calls.append(bool(kwargs.get("impersonate_chrome")))
+                out_file.write_bytes(b"video-data")
+                return 0, [], False
+
+            cancel_ev = asyncio.Event()
+            with (
+                patch.object(uploader, "ensure_ytdlp", return_value=["yt-dlp"]),
+                patch.object(uploader, "has_curl_cffi", return_value=True),
+                patch.object(uploader, "_validate_external_url", side_effect=_identity_validator),
+                patch.object(uploader, "_run_ytdlp_probe", side_effect=_fake_probe),
+                patch.object(uploader, "_exec_ytdlp_download", side_effect=_fake_dl),
+                patch.object(uploader, "_file_has_video_stream", AsyncMock(return_value=True)),
+            ):
+                await uploader.probe_url_info("https://old.donghualife.com/episode/alquimia-suprema-2-episodio-x1")
+                self.assertTrue(
+                    uploader._should_impersonate_host("https://old.donghualife.com/episode/alquimia-suprema-2-episodio-x5")
+                )
+                result_path = await uploader._download_with_ytdlp(
+                    url="https://old.donghualife.com/episode/alquimia-suprema-2-episodio-x5",
+                    dest_dir=dest_dir,
+                    max_allowed_bytes=500 * 1024 * 1024,
+                    cancel_event=cancel_ev,
+                )
+
+            self.assertEqual(probe_calls, [False, True])
+            self.assertEqual(dl_calls, [True])
+            self.assertEqual(result_path, out_file.resolve())
+
+    async def test_download_with_ytdlp_recovers_from_hls_503_with_non_hls_format(self) -> None:
+        recorded_fmt_exprs: list[str] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest_dir = Path(tmp)
+            out_file = dest_dir / "ep5.mp4"
+
+            async def _fake_exec(**kwargs):
+                recorded_fmt_exprs.append(kwargs["fmt_expr"])
+                if len(recorded_fmt_exprs) == 1:
+                    return (
+                        1,
+                        [
+                            "[RumbleEmbed] v76pzja: Downloading m3u8 information",
+                            "[hlsnative] Downloading m3u8 manifest",
+                            "ERROR: unable to download video data: HTTP Error 503: Service Unavailable",
+                        ],
+                        False,
+                    )
+                out_file.write_bytes(b"mp4-direct-stream")
+                return 0, [], False
+
+            cancel_ev = asyncio.Event()
+            with (
+                patch.object(uploader, "ensure_ytdlp", return_value=["yt-dlp"]),
+                patch.object(uploader, "has_curl_cffi", return_value=True),
+                patch.object(uploader, "_exec_ytdlp_download", side_effect=_fake_exec),
+                patch.object(uploader, "_file_has_video_stream", AsyncMock(return_value=True)),
+                patch.object(uploader.asyncio, "sleep", AsyncMock(return_value=None)),
+            ):
+                result_path = await uploader._download_with_ytdlp(
+                    url="https://old.donghualife.com/episode/alquimia-suprema-2-episodio-x5",
+                    dest_dir=dest_dir,
+                    max_allowed_bytes=500 * 1024 * 1024,
+                    cancel_event=cancel_ev,
+                )
+
+            self.assertEqual(len(recorded_fmt_exprs), 2)
+            self.assertNotIn("[protocol!^=m3u8]", recorded_fmt_exprs[0])
+            self.assertIn("[protocol!^=m3u8]", recorded_fmt_exprs[1])
+            self.assertEqual(result_path, out_file.resolve())
+
+            # Subcaso: si tampoco existe formato sin m3u8, reintenta el manifiesto original tras pausa
+            recorded_fmt_exprs.clear()
+            out_file2 = dest_dir / "ep5_hls.mp4"
+
+            async def _fake_exec_hls_only(**kwargs):
+                recorded_fmt_exprs.append(kwargs["fmt_expr"])
+                if len(recorded_fmt_exprs) == 1:
+                    return 1, ["ERROR: unable to download video data: HTTP Error 503: Service Unavailable"], False
+                if len(recorded_fmt_exprs) == 2:
+                    return 1, ["ERROR: Requested format is not available"], False
+                out_file2.write_bytes(b"hls-retry-ok")
+                return 0, [], False
+
+            with (
+                patch.object(uploader, "ensure_ytdlp", return_value=["yt-dlp"]),
+                patch.object(uploader, "has_curl_cffi", return_value=True),
+                patch.object(uploader, "_exec_ytdlp_download", side_effect=_fake_exec_hls_only),
+                patch.object(uploader, "_file_has_video_stream", AsyncMock(return_value=True)),
+                patch.object(uploader.asyncio, "sleep", AsyncMock(return_value=None)),
+            ):
+                result_path2 = await uploader._download_with_ytdlp(
+                    url="https://old.donghualife.com/episode/alquimia-suprema-2-episodio-x6",
+                    dest_dir=dest_dir,
+                    max_allowed_bytes=500 * 1024 * 1024,
+                    cancel_event=cancel_ev,
+                )
+
+            self.assertEqual(len(recorded_fmt_exprs), 3)
+            self.assertIn("[protocol!^=m3u8]", recorded_fmt_exprs[1])
+            self.assertNotIn("[protocol!^=m3u8]", recorded_fmt_exprs[2])
+            self.assertEqual(result_path2, out_file2.resolve())
+
+    async def test_perform_download_skips_probe_and_falls_back_to_playwright_only_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = BotConfig(
+                api_id=1,
+                api_hash="hash",
+                bot_token="token",
+                owner_id=100,
+                work_dir=Path(tmp) / "work",
+                data_dir=Path(tmp) / "data",
+                bin_dir=Path(tmp) / "bin",
+                links_dir=Path(tmp) / "links",
+                workspace_dir=Path(tmp) / "ws",
+                db_path=Path(tmp) / "data" / "bot.db",
+            )
+            cfg.work_dir.mkdir(parents=True, exist_ok=True)
+            cfg.data_dir.mkdir(parents=True, exist_ok=True)
+            qm = queue_manager.QueueManager(
+                client=MagicMock(),
+                db=MagicMock(),
+                config=cfg,
+                direct_store=MagicMock(),
+                user_session=MagicMock(),
+            )
+            status_msg = MagicMock()
+            status_msg.edit_text = AsyncMock(return_value=None)
+            updater = ui_helpers.ProgressUpdater(status_msg, interval_sec=0.0)
+            job_dir = Path(tmp) / "job"
+            job_dir.mkdir(parents=True, exist_ok=True)
+            ep_url = "https://old.donghualife.com/episode/alquimia-suprema-2-episodio-x6"
+
+            # Caso 1: descarga directa exitosa -> no invoca probe_url_info ni sniff_web_media
+            job1 = queue_manager.CompressionJob(
+                job_id="opt1",
+                user_id=100,
+                chat_id=100,
+                status_message=status_msg,
+                filename="Alquimia Suprema - S02E06.mp4",
+                options=CompressionOptions(),
+                source_url=ep_url,
+                needs_web_sniff=True,
+                action_kind="download_only",
+            )
+            direct_file = job_dir / "ep6.mp4"
+            direct_file.write_bytes(b"ok")
+
+            with (
+                patch.object(uploader, "probe_url_info", AsyncMock()) as mock_probe,
+                patch.object(queue_manager, "download_from_url", AsyncMock(return_value=direct_file)) as mock_dl,
+                patch.object(queue_manager, "sniff_web_media", AsyncMock()) as mock_sniff,
+                patch.object(queue_manager, "is_playwright_available", return_value=True),
+            ):
+                res1 = await qm._perform_download(job1, job_dir, updater, None)
+
+            self.assertEqual(res1, direct_file)
+            mock_probe.assert_not_awaited()
+            mock_sniff.assert_not_awaited()
+            mock_dl.assert_awaited_once()
+
+            # Caso 2: falla descarga directa -> cae a sniff_web_media y reintenta con stream capturado
+            job2 = queue_manager.CompressionJob(
+                job_id="opt2",
+                user_id=100,
+                chat_id=100,
+                status_message=status_msg,
+                filename="Alquimia Suprema - S02E07.mp4",
+                options=CompressionOptions(),
+                source_url="https://old.donghualife.com/episode/alquimia-suprema-2-episodio-x7",
+                needs_web_sniff=True,
+                action_kind="download_only",
+            )
+            sniffed_file = job_dir / "master.mp4"
+            sniffed_file.write_bytes(b"ok2")
+            sniff_res = web_sniffer.WebSniffResult(
+                page_url=job2.source_url,
+                title="Ep 7",
+                streams=[
+                    web_sniffer.CapturedStream(
+                        stream_url="https://cdn.example/ep7.m3u8",
+                        kind="hls",
+                        headers={"Referer": job2.source_url},
+                        cookies={"cf": "1"},
+                    )
+                ],
+                chapters=[],
+            )
+            with (
+                patch.object(uploader, "probe_url_info", AsyncMock()) as mock_probe2,
+                patch.object(
+                    queue_manager,
+                    "download_from_url",
+                    AsyncMock(side_effect=[RuntimeError("no extractor"), sniffed_file]),
+                ) as mock_dl2,
+                patch.object(queue_manager, "sniff_web_media", AsyncMock(return_value=sniff_res)) as mock_sniff2,
+                patch.object(queue_manager, "is_playwright_available", return_value=True),
+            ):
+                res2 = await qm._perform_download(job2, job_dir, updater, None)
+
+            mock_probe2.assert_not_awaited()
+            mock_sniff2.assert_awaited_once()
+            self.assertEqual(mock_dl2.call_count, 2)
+            self.assertEqual(mock_dl2.call_args_list[1].kwargs["url"], "https://cdn.example/ep7.m3u8")
+            self.assertEqual(res2.name, "Alquimia Suprema - S02E07.mp4")
+
+    async def test_batch_webcap_all_does_not_skip_previously_processed_chapters(self) -> None:
+        callbacks: list[tuple[object, object]] = []
+
+        class _FakeApp:
+            def on_message(self, flt):
+                return lambda fn: fn
+
+            def on_callback_query(self, flt):
+                def _dec(fn):
+                    callbacks.append((flt, fn))
+                    return fn
+
+                return _dec
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = BotConfig(
+                api_id=1,
+                api_hash="hash",
+                bot_token="token",
+                owner_id=100,
+                work_dir=Path(tmp) / "work",
+                data_dir=Path(tmp) / "data",
+                bin_dir=Path(tmp) / "bin",
+                links_dir=Path(tmp) / "links",
+                workspace_dir=Path(tmp) / "ws",
+                db_path=Path(tmp) / "data" / "bot.db",
+            )
+            db = MagicMock()
+            db.is_item_processed = AsyncMock(
+                side_effect=lambda k: {"title": "ya procesado"} if "x1" in k or "x2" in k else None
+            )
+
+            enqueued_jobs = []
+            qm = MagicMock()
+            qm.has_active_dedup_key = MagicMock(side_effect=lambda k: "x3" in k)
+
+            async def _fake_enqueue(job):
+                enqueued_jobs.append(job)
+                return len(enqueued_jobs)
+
+            qm.enqueue = AsyncMock(side_effect=_fake_enqueue)
+
+            fake_app = _FakeApp()
+            user_handlers.register_user_handlers(
+                app=fake_app,  # type: ignore[arg-type]
+                config=cfg,
+                db=db,
+                queue_mgr=qm,
+                live_monitor=MagicMock(),
+                user_session=MagicMock(),
+            )
+            cb_web_capture = next(fn for _, fn in callbacks if fn.__name__ == "cb_web_capture")
+            web_drafts = inspect.getclosurevars(cb_web_capture).nonlocals["web_drafts"]
+
+            reply_msg = MagicMock()
+            reply_msg.edit_text = AsyncMock(return_value=None)
+            reply_msg.reply_text = AsyncMock(return_value=MagicMock())
+
+            ch1 = web_sniffer.DetectedChapter(number=1, season=2, title="Ep 1", url="https://old.donghualife.com/episode/alquimia-suprema-2-episodio-x1")
+            ch2 = web_sniffer.DetectedChapter(number=2, season=2, title="Ep 2", url="https://old.donghualife.com/episode/alquimia-suprema-2-episodio-x2")
+            ch3 = web_sniffer.DetectedChapter(number=3, season=2, title="Ep 3", url="https://old.donghualife.com/episode/alquimia-suprema-2-episodio-x3")
+
+            web_drafts["tokbatch"] = user_handlers.WebCaptureDraft(
+                token="tokbatch",
+                user_id=100,
+                user_label="User",
+                chat_id=100,
+                page_url="https://old.donghualife.com/season/alquimia-suprema-2",
+                title="Alquimia Suprema - 2",
+                filename="Alquimia Suprema.mp4",
+                url_info=None,
+                sniff_result=web_sniffer.WebSniffResult(
+                    page_url="https://old.donghualife.com/season/alquimia-suprema-2",
+                    title="Alquimia Suprema - 2",
+                    streams=[],
+                    chapters=[ch2, ch3, ch1],
+                ),
+                selected_height=720,
+                mode_compress=False,
+                options=CompressionOptions(),
+                message=reply_msg,
+                series_name="Alquimia Suprema",
+                series_season=2,
+            )
+
+            query = MagicMock()
+            query.data = "webcap:tokbatch:all"
+            query.from_user = MagicMock()
+            query.from_user.id = 100
+            query.answer = AsyncMock(return_value=None)
+
+            await cb_web_capture(fake_app, query)
+
+            # x1 y x2 estaban en processed_history pero NO se omiten; solo x3 (ya activo en cola) se omite
+            self.assertEqual(len(enqueued_jobs), 2)
+            self.assertEqual([j.filename for j in enqueued_jobs], ["Alquimia Suprema - S02E01.mp4", "Alquimia Suprema - S02E02.mp4"])
+            db.is_item_processed.assert_not_awaited()
+            edited_txt = reply_msg.edit_text.call_args.args[0]
+            self.assertIn("Encolados:** `2` capítulos", edited_txt)
+            self.assertIn("Omitidos (ya activos en cola):** `1`", edited_txt)
 
 
 if __name__ == "__main__":

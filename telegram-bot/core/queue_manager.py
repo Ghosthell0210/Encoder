@@ -93,7 +93,6 @@ from core.uploader import (
     DirectLinkStore,
     _validate_external_url,
     download_from_url,
-    probe_url_info,
     record_livestream,
     upload_large_file,
 )
@@ -2769,67 +2768,81 @@ class QueueManager:
             dl_headers = dict(job.custom_headers)
             dl_cookies = dict(job.custom_cookies)
 
-            if job.needs_web_sniff:
-                resolved_directly = False
-                with contextlib.suppress(Exception):
-                    probe_res = await probe_url_info(
-                        job.source_url,
-                        gofile_token=self.config.gofile_token,
-                    )
-                    if probe_res.formats or probe_res.is_direct:
-                        resolved_directly = True
+            async def _run_download(
+                target_url: str,
+                target_headers: dict[str, str],
+                target_cookies: dict[str, str],
+            ) -> Path:
+                return await download_from_url(
+                    url=target_url,
+                    dest_dir=dest_dir,
+                    max_allowed_bytes=max_allow_single,
+                    cancel_event=job.cancel_event,
+                    on_progress=_dl_progress,
+                    max_height=job.download_max_height,
+                    gofile_token=self.config.gofile_token,
+                    max_ytdlp_bytes=max_allow_merge,
+                    expect_video=False
+                    if audio_only_fmt
+                    else (
+                        job.expect_video
+                        or (job.action_kind not in {"download_only", "save_to_workspace", "extract_to_workspace"})
+                    ),
+                    on_stage=_dl_stage,
+                    audio_lang=job.audio_lang,
+                    embed_subs=job.embed_subs and job.action_kind == "download_only",
+                    sub_langs=job.sub_langs,
+                    audio_only_format=audio_only_fmt,
+                    pre_resolved_host=job.resolved_host,
+                    custom_headers=target_headers or None,
+                    custom_cookies=target_cookies or None,
+                )
 
-                if not resolved_directly:
-                    if not is_playwright_available():
-                        raise RuntimeError(
-                            f"El capítulo `{job.filename[:48]}` requiere navegador headless (Playwright) "
-                            "porque no expone stream directo a yt-dlp."
-                        )
-                    job.phase = "Capturando stream web"
-                    await updater.update(
-                        f"🌐 **Abriendo Página del Capítulo (Chromium)**\n"
-                        f"`{DIVIDER}`\n"
-                        f"├ **Objetivo:** `{job.filename[:56]}`\n"
-                        f"└ Interceptando stream fresco del reproductor...",
-                        reply_markup=cancel_kb,
-                        force=True,
-                    )
-                    sniff = await sniff_web_media(job.source_url, _validate_external_url)
-                    if not sniff.streams:
-                        raise RuntimeError(
-                            f"No se detectó ningún video reproducible en `{job.filename[:48]}`."
-                        )
-                    best_stream = sniff.streams[0]
-                    chosen_url = best_stream.stream_url
-                    if job.download_max_height and best_stream.variants:
-                        matched = [
-                            v for v in best_stream.variants if v.height <= job.download_max_height
-                        ]
-                        chosen_var = matched[0] if matched else best_stream.variants[0]
-                        chosen_url = chosen_var.url
-                    dl_url = chosen_url
-                    dl_headers = dict(best_stream.headers or sniff.page_headers)
-                    dl_cookies = dict(best_stream.cookies or sniff.cookies)
+            try:
+                downloaded_path = await _run_download(dl_url, dl_headers, dl_cookies)
+            except (JobCancelledError, asyncio.CancelledError):
+                raise
+            except Exception as direct_exc:
+                if job.cancel_event.is_set():
+                    raise JobCancelledError("Descarga cancelada.") from direct_exc
+                if (
+                    not job.needs_web_sniff
+                    or "espacio" in str(direct_exc).lower()
+                    or not is_playwright_available()
+                ):
+                    raise
 
-            downloaded_path = await download_from_url(
-                url=dl_url,
-                dest_dir=dest_dir,
-                max_allowed_bytes=max_allow_single,
-                cancel_event=job.cancel_event,
-                on_progress=_dl_progress,
-                max_height=job.download_max_height,
-                gofile_token=self.config.gofile_token,
-                max_ytdlp_bytes=max_allow_merge,
-                expect_video=False if audio_only_fmt else (job.expect_video or (job.action_kind not in {"download_only", "save_to_workspace", "extract_to_workspace"})),
-                on_stage=_dl_stage,
-                audio_lang=job.audio_lang,
-                embed_subs=job.embed_subs and job.action_kind == "download_only",
-                sub_langs=job.sub_langs,
-                audio_only_format=audio_only_fmt,
-                pre_resolved_host=job.resolved_host,
-                custom_headers=dl_headers or None,
-                custom_cookies=dl_cookies or None,
-            )
+                logger.info(
+                    "Descarga directa yt-dlp falló para %s (%s); interceptando stream con Chromium...",
+                    job.filename[:48] or job.job_id,
+                    str(direct_exc)[:120],
+                )
+                job.phase = "Capturando stream web"
+                await updater.update(
+                    f"🌐 **Abriendo Página del Capítulo (Chromium)**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Objetivo:** `{job.filename[:56]}`\n"
+                    f"└ Interceptando stream fresco del reproductor...",
+                    reply_markup=cancel_kb,
+                    force=True,
+                )
+                sniff = await sniff_web_media(job.source_url, _validate_external_url)
+                if not sniff.streams:
+                    raise RuntimeError(
+                        f"No se detectó ningún video reproducible en `{job.filename[:48]}`."
+                    ) from direct_exc
+                best_stream = sniff.streams[0]
+                chosen_url = best_stream.stream_url
+                if job.download_max_height and best_stream.variants:
+                    matched = [
+                        v for v in best_stream.variants if v.height <= job.download_max_height
+                    ]
+                    chosen_var = matched[0] if matched else best_stream.variants[0]
+                    chosen_url = chosen_var.url
+                dl_url = chosen_url
+                dl_headers = dict(best_stream.headers or sniff.page_headers)
+                dl_cookies = dict(best_stream.cookies or sniff.cookies)
+                downloaded_path = await _run_download(dl_url, dl_headers, dl_cookies)
             # Aplicar nombre limpio (Serie - S01E01 / sin [id] / evitar nombres genéricos master.mp4)
             target_stem = ""
             if job.options.custom_output_name.strip():

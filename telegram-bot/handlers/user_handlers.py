@@ -800,7 +800,7 @@ def register_user_handlers(
         action_kind: ActionKind = "compress" if draft.mode_compress else "download_only"
         for ch in ordered_chapters:
             chap_key = make_canonical_item_key(ch.url)
-            if (await db.is_item_processed(chap_key)) is not None or queue_mgr.has_active_dedup_key(chap_key):
+            if queue_mgr.has_active_dedup_key(chap_key):
                 skipped_dup += 1
                 continue
 
@@ -2345,7 +2345,7 @@ def register_user_handlers(
                 with contextlib.suppress(Exception):
                     await message.delete()
                 queued, skipped = await _enqueue_web_chapters(wdraft, chosen_chaps, wdraft.message)
-                dup_note = f"\n♻️ **Omitidos (ya descargados/en cola):** `{skipped}`" if skipped else ""
+                dup_note = f"\n♻️ **Omitidos (ya activos en cola):** `{skipped}`" if skipped else ""
                 with contextlib.suppress(Exception):
                     await wdraft.message.edit_text(
                         f"📚 **Rango de Capítulos Encolado**\n"
@@ -4309,7 +4309,7 @@ def register_user_handlers(
                 draft, draft.sniff_result.chapters, draft.message
             )
             await query.answer(f"{queued} capítulos encolados")
-            dup_note = f"\n♻️ **Omitidos (ya procesados/en cola):** `{skipped}`" if skipped else ""
+            dup_note = f"\n♻️ **Omitidos (ya activos en cola):** `{skipped}`" if skipped else ""
             with contextlib.suppress(Exception):
                 await draft.message.edit_text(
                     f"📚 **Todos los Capítulos Encolados**\n"
@@ -4523,7 +4523,7 @@ def register_user_handlers(
                 all_chapters,
                 s_draft.message,
             )
-            dup_note = f"\n♻️ **Omitidos (ya procesados/en cola):** `{skipped}`" if skipped else ""
+            dup_note = f"\n♻️ **Omitidos (ya activos en cola):** `{skipped}`" if skipped else ""
             with contextlib.suppress(Exception):
                 await s_draft.message.edit_text(
                     f"📚 **Todas las Temporadas Encoladas (`{len(ordered_seasons)}` temps)**\n"
