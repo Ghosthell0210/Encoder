@@ -675,7 +675,8 @@ async def probe_url_info(url: str, gofile_token: str = "") -> UrlProbeInfo:
         if isinstance(first, dict):
             data = first
 
-    title = str(data.get("title") or "video_enlace").strip()
+    raw_title = str(data.get("title") or "video_enlace").strip()
+    title = re.sub(r"\s*\[[A-Za-z0-9_-]{4,24}\]\s*$", "", raw_title).strip() or raw_title
     safe_stem = "".join(c if c.isalnum() or c in " -_." else "_" for c in title).strip(" .")
     dur_raw = data.get("duration")
     duration = float(dur_raw) if isinstance(dur_raw, (int, float)) and dur_raw > 0 else None
@@ -1424,7 +1425,7 @@ async def _exec_ytdlp_download(
     custom_headers: dict[str, str] | None = None,
     custom_cookies: dict[str, str] | None = None,
 ) -> tuple[int, list[str], bool]:
-    out_tmpl = str(dest_root / "%(title).70B [%(id).20B].%(ext)s")
+    out_tmpl = str(dest_root / "%(title).90B.%(ext)s")
     cmd = [
         *base_cmd,
         "--no-playlist",
@@ -1619,7 +1620,7 @@ async def _download_with_ytdlp(
     if audio_only_format is not None:
         extra_args.extend(["--extract-audio", "--audio-format", audio_only_format, "--audio-quality", "0"])
     else:
-        extra_args.extend(["-S", "res,fps"])
+        extra_args.extend(["-S", "res,fps,vcodec:vp9"])
         if embed_subs:
             sub_expr = (sub_langs or "es.*,es,en.*,en").strip()
             extra_args.extend(

@@ -13,13 +13,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from html import unescape
+from html.parser import HTMLParser
 import importlib.util
 import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Literal
-from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urljoin, urlunparse
 
 import aiohttp
 
@@ -54,14 +56,51 @@ _MEDIA_URL_RE = re.compile(
 _SEGMENT_ONLY_RE = re.compile(r"\.(?:ts|m4s|aac|vtt|srt|jpg|jpeg|png|webp|gif|css|js)(?:$|[?#])", re.IGNORECASE)
 
 _CHAPTER_URL_NUM_PATTERNS = (
-    re.compile(r"(?:capitulo|cap|episodio|episode|ep|chapter|chap)[-_/.?=]*(\d{1,4})\b", re.IGNORECASE),
+    re.compile(r"(?:capitulo|cap|episodio|episode|ep|chapter|chap)[-_/.?=]*x?(\d{1,4})\b", re.IGNORECASE),
+    re.compile(r"[-_/]x(\d{1,4})(?:\.html?)?/?$", re.IGNORECASE),
     re.compile(r"[-_/](\d{1,4})(?:\.html?)?/?$", re.IGNORECASE),
-    re.compile(r"[?&](?:ep|cap|episode|chapter|e|c|p)=(\d{1,4})\b", re.IGNORECASE),
+    re.compile(r"[?&](?:ep|cap|episode|chapter|e|c|p)=x?(\d{1,4})\b", re.IGNORECASE),
 )
 _CHAPTER_TEXT_NUM_PATTERNS = (
-    re.compile(r"(?:cap[íi]tulo|cap\.?|episodio|ep\.?|episode|chapter)\s*#?\s*(\d{1,4})\b", re.IGNORECASE),
-    re.compile(r"^\s*#?(\d{1,4})\s*$"),
+    re.compile(r"(?:cap[íi]tulo|cap\.?|episodio|ep\.?|episode|chapter)\s*#?\s*x?\s*(\d{1,4})\b", re.IGNORECASE),
+    re.compile(r"^\s*#?x?(\d{1,4})\s*$", re.IGNORECASE),
 )
+_EXPLICIT_EPISODE_PATH_RE = re.compile(
+    r"(?:capitulo|cap|episodio|episode|ep|chapter|chap)[-_/.?=]*x?(\d{1,4})\b|[?&](?:ep|cap|episode|chapter|e|c)=x?(\d{1,4})\b",
+    re.IGNORECASE,
+)
+_SERIES_OVERVIEW_PATH_RE = re.compile(
+    r"/(?:anime|serie|series|donghua|show|title|pelicula|dorama|kdrama)/",
+    re.IGNORECASE,
+)
+
+_INVALID_FS_CHARS_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_TRAILING_BRACKET_ID_RE = re.compile(r"\s*\[[A-Za-z0-9_-]{4,24}\]\s*$")
+_GENERIC_PAGE_TITLE_RE = re.compile(
+    r"^(?:just a moment|attention required|cloudflare|403|404|error|video|watch|player|embed|rumble|ok\.ru).*$",
+    re.IGNORECASE,
+)
+_SITE_SUFFIX_RE = re.compile(
+    r"\s*(?:\||—|–|-)\s*(?:ver\s+online|online|sub\s+espa[ñn]ol|espa[ñn]ol|latino|hd|donghualife|animeflv|jkanime|tioanime|monoschinos|henaojara|pelisplus|cuevana)[^|]*$",
+    re.IGNORECASE,
+)
+_LOWER_TITLE_WORDS = {"de", "del", "la", "las", "el", "los", "y", "e", "o", "u", "en", "a", "al", "con", "por", "para", "of", "the", "and", "in", "on", "to"}
+
+
+@dataclass(slots=True)
+class SeriesEpisodeMeta:
+    series_name: str
+    season: int = 1
+    episode: int | None = None
+    formatted_stem: str = ""
+
+
+@dataclass(slots=True)
+class WebPageContext:
+    page_url: str
+    title: str
+    chapters: list["DetectedChapter"]
+    series_meta: SeriesEpisodeMeta | None = None
 
 
 @dataclass(slots=True)
@@ -100,6 +139,233 @@ class WebSniffResult:
     chapters: list[DetectedChapter]
     cookies: dict[str, str] = field(default_factory=dict)
     page_headers: dict[str, str] = field(default_factory=dict)
+    series_meta: SeriesEpisodeMeta | None = None
+
+
+def strip_bracketed_id(name: str) -> str:
+    raw = (name or "").strip()
+    if not raw:
+        return ""
+    if "." in raw and len(raw.rsplit(".", 1)[1]) <= 6:
+        stem, ext = raw.rsplit(".", 1)
+        cleaned_stem = _TRAILING_BRACKET_ID_RE.sub("", stem).strip(" .")
+        return f"{cleaned_stem}.{ext}" if cleaned_stem else raw
+    return _TRAILING_BRACKET_ID_RE.sub("", raw).strip(" .")
+
+
+def sanitize_filename_stem(stem: str, max_len: int = 110) -> str:
+    cleaned = _INVALID_FS_CHARS_RE.sub(" ", (stem or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .-")
+    return cleaned[:max_len].strip(" .-")
+
+
+def format_series_episode_stem(
+    series_name: str,
+    season: int = 1,
+    episode: int | None = None,
+) -> str:
+    clean_series = sanitize_filename_stem(series_name, max_len=92)
+    if not clean_series:
+        clean_series = "Serie"
+    s_num = max(1, min(99, int(season or 1)))
+    if episode is not None and episode > 0:
+        return sanitize_filename_stem(f"{clean_series} - S{s_num:02d}E{int(episode):02d}", max_len=110)
+    return clean_series
+
+
+def _humanize_slug_phrase(slug: str) -> str:
+    words = [w for w in re.split(r"[-_+]+", unquote(slug).strip()) if w]
+    out: list[str] = []
+    for idx, w in enumerate(words):
+        low = w.lower()
+        if idx > 0 and low in _LOWER_TITLE_WORDS:
+            out.append(low)
+        elif low.isdigit():
+            out.append(low)
+        else:
+            out.append(low.capitalize())
+    return " ".join(out)
+
+
+def _clean_html_title_candidate(raw_title: str) -> str:
+    t = unescape(re.sub(r"\s+", " ", (raw_title or "")).strip())
+    if not t or _GENERIC_PAGE_TITLE_RE.match(t):
+        return ""
+    for _ in range(3):
+        t2 = _SITE_SUFFIX_RE.sub("", t).strip(" -|–—")
+        if t2 == t:
+            break
+        t = t2
+    t = re.sub(r"\s*\((?:sub\s+espa[ñn]ol|espa[ñn]ol|latino|hd|\d{4})\)\s*$", "", t, flags=re.IGNORECASE).strip()
+    t = re.sub(r"^(?:ver|descargar)\s+", "", t, flags=re.IGNORECASE).strip()
+    return t
+
+
+def _split_series_and_season(raw_series: str) -> tuple[str, int]:
+    s = re.sub(r"\s+", " ", (raw_series or "")).strip(" -|_:")
+    if not s:
+        return "", 1
+
+    season = 1
+    m_explicit = re.search(
+        r"(?:^|[\s._-])(?:temporada|temp\.?|season|parte|part|cour|s)\s*[-_.:]?\s*(\d{1,2})\s*$",
+        s,
+        re.IGNORECASE,
+    )
+    if m_explicit:
+        val = int(m_explicit.group(1))
+        if 1 <= val <= 30:
+            season = val
+            s = s[: m_explicit.start()].strip(" -|_:")
+            return s, season
+
+    m_ord = re.search(
+        r"\b(\d{1,2})(?:st|nd|rd|th|ra|da|va)?\s+(?:temporada|season)\b",
+        s,
+        re.IGNORECASE,
+    )
+    if m_ord:
+        val = int(m_ord.group(1))
+        if 1 <= val <= 30:
+            season = val
+            s = re.sub(
+                r"\b\d{1,2}(?:st|nd|rd|th|ra|da|va)?\s+(?:temporada|season)\b",
+                "",
+                s,
+                flags=re.IGNORECASE,
+            ).strip(" -|_:")
+            return s, season
+
+    m_trail = re.search(r"\s+(\d{1,2})$", s)
+    if m_trail:
+        val = int(m_trail.group(1))
+        if 2 <= val <= 20:
+            prefix = s[: m_trail.start()].strip(" -|_:")
+            if len(prefix) >= 3:
+                return prefix, val
+
+    return s, season
+
+
+def _parse_series_text(raw_text: str) -> tuple[str, int | None, int | None]:
+    txt = re.sub(r"\s+", " ", (raw_text or "")).strip()
+    if not txt:
+        return "", None, None
+
+    # 1. S02E01 / S2 E01
+    m_se = re.search(r"\bS(\d{1,2})\s*[-_.]?\s*E(\d{1,4})\b", txt, re.IGNORECASE)
+    if m_se:
+        season = int(m_se.group(1))
+        episode = int(m_se.group(2))
+        before = txt[: m_se.start()].strip(" -|_:")
+        clean_s, _ = _split_series_and_season(before)
+        return clean_s or before, season, episode
+
+    # 2. 2x01 (evitar 1920x1080)
+    m_sx = re.search(r"(?:^|[\s_-])(\d{1,2})x(\d{1,4})\b", txt, re.IGNORECASE)
+    if m_sx:
+        season = int(m_sx.group(1))
+        episode = int(m_sx.group(2))
+        if 1 <= season <= 30 and episode <= 2000:
+            before = txt[: m_sx.start()].strip(" -|_:")
+            clean_s, _ = _split_series_and_season(before)
+            return clean_s or before, season, episode
+
+    # 3. Episodio x1 / Capitulo 12 / Ep 03 / Episode 4
+    m_ep = re.search(
+        r"\b(?:episodio|cap[íi]tulo|cap\.?|episode|ep\.?|chapter)\s*#?\s*x?\s*(\d{1,4})\b",
+        txt,
+        re.IGNORECASE,
+    )
+    if m_ep:
+        episode = int(m_ep.group(1))
+        before = txt[: m_ep.start()].strip(" -|_:,")
+        clean_s, season = _split_series_and_season(before)
+        return clean_s or before, season, episode
+
+    return "", None, None
+
+
+def extract_series_episode_meta(
+    page_url: str,
+    html_title: str = "",
+    fallback_series: str = "",
+    fallback_season: int | None = None,
+) -> SeriesEpisodeMeta | None:
+    """Extrae Nombre de Serie, Temporada y Episodio desde la página web y el slug de URL."""
+    parsed = urlparse((page_url or "").strip())
+    segments = [seg for seg in parsed.path.split("/") if seg]
+    slug_raw = ""
+    if segments:
+        # Preferir el segmento que contenga marcador de episodio o el último segmento descriptivo
+        for seg in reversed(segments):
+            if re.search(r"[-_]", seg) and not re.fullmatch(r"\d+", seg):
+                slug_raw = re.sub(r"\.[a-z0-9]{2,5}$", "", seg, flags=re.IGNORECASE)
+                break
+        if not slug_raw:
+            slug_raw = re.sub(r"\.[a-z0-9]{2,5}$", "", segments[-1], flags=re.IGNORECASE)
+
+    human_slug = _humanize_slug_phrase(slug_raw) if slug_raw else ""
+    clean_html = _clean_html_title_candidate(html_title)
+
+    html_series, html_season, html_ep = _parse_series_text(clean_html)
+    slug_series, slug_season, slug_ep = _parse_series_text(human_slug)
+
+    episode = html_ep if html_ep is not None else slug_ep
+    if episode is None and clean_html:
+        m_num_only = re.search(r"^\s*(?:cap[íi]tulo|cap\.?|episodio|ep\.?)?\s*#?\s*x?(\d{1,4})\s*$", clean_html, re.IGNORECASE)
+        if m_num_only:
+            episode = int(m_num_only.group(1))
+
+    # Elegir mejor nombre de serie (preferir HTML limpio cuando coincide con la longitud/forma, o slug)
+    chosen_series = ""
+    chosen_season = 1
+    if html_series and len(html_series) >= 2:
+        chosen_series = html_series
+        chosen_season = html_season or 1
+    elif slug_series and len(slug_series) >= 2:
+        chosen_series = slug_series
+        chosen_season = slug_season or 1
+    elif clean_html and not re.fullmatch(r"[\d#\s]+", clean_html):
+        s_only, s_season = _split_series_and_season(clean_html)
+        if s_only and not re.search(r"^(?:episodio|cap[íi]tulo|ep)\b", s_only, re.IGNORECASE):
+            chosen_series = s_only
+            chosen_season = s_season
+    if not chosen_series and fallback_series:
+        s_fb, fb_season = _split_series_and_season(fallback_series)
+        chosen_series = s_fb or fallback_series
+        chosen_season = fallback_season or fb_season
+    elif not chosen_series and human_slug and not _SERIES_OVERVIEW_PATH_RE.search(parsed.path):
+        s_slug, s_slug_season = _split_series_and_season(human_slug)
+        chosen_series = s_slug or human_slug
+        chosen_season = s_slug_season
+    elif not chosen_series and human_slug:
+        s_slug, s_slug_season = _split_series_and_season(human_slug)
+        chosen_series = s_slug or human_slug
+        chosen_season = s_slug_season
+
+    if fallback_season and chosen_season == 1 and fallback_season > 1:
+        chosen_season = fallback_season
+
+    # Re-aplicar season desde slug si HTML no indicó temporada pero slug sí (ej. "Alquimia Suprema 2")
+    if chosen_season == 1 and slug_season and slug_season > 1:
+        chosen_season = slug_season
+
+    if not chosen_series:
+        return None
+
+    # Evitar falsos positivos de series cuando no hay episodio NI contexto de serie explícito
+    is_series_page = bool(_SERIES_OVERVIEW_PATH_RE.search(parsed.path))
+    if episode is None and not is_series_page and not fallback_series:
+        return None
+
+    stem = format_series_episode_stem(chosen_series, season=chosen_season, episode=episode)
+    return SeriesEpisodeMeta(
+        series_name=sanitize_filename_stem(chosen_series, max_len=92),
+        season=chosen_season,
+        episode=episode,
+        formatted_stem=stem,
+    )
 
 
 def is_playwright_available() -> bool:
@@ -236,14 +502,26 @@ async def _head_direct_size(
     return None
 
 
-def _extract_episode_number(url: str, text: str) -> int | None:
+def _is_series_index_url(url: str) -> bool:
+    path = urlparse(url or "").path
+    if _EXPLICIT_EPISODE_PATH_RE.search(url or ""):
+        return False
+    return bool(_SERIES_OVERVIEW_PATH_RE.search(path))
+
+
+def _extract_episode_number(url: str, text: str, *, allow_bare_trailing: bool = True) -> int | None:
     for pat in _CHAPTER_TEXT_NUM_PATTERNS:
         m = pat.search(text or "")
         if m:
             num = int(m.group(1))
             if 0 < num <= 3000:
                 return num
-    for pat in _CHAPTER_URL_NUM_PATTERNS:
+    patterns = _CHAPTER_URL_NUM_PATTERNS if allow_bare_trailing else (
+        _CHAPTER_URL_NUM_PATTERNS[0],
+        _CHAPTER_URL_NUM_PATTERNS[1],
+        _CHAPTER_URL_NUM_PATTERNS[3],
+    )
+    for pat in patterns:
         m = pat.search(url or "")
         if m:
             num = int(m.group(1))
@@ -254,8 +532,31 @@ def _extract_episode_number(url: str, text: str) -> int | None:
 
 def _url_slug_prefix(url: str) -> str:
     path = urlparse(url).path.rstrip("/")
-    stripped = re.sub(r"(\d+)(?:\.html?)?$", "", path)
+    stripped = re.sub(
+        r"(?:[-_/.](?:capitulo|cap|episodio|episode|ep|chapter|chap))?[-_/.]?x?\d+(?:\.html?)?$",
+        "",
+        path,
+        flags=re.IGNORECASE,
+    )
+    if stripped == path:
+        stripped = re.sub(r"(\d+)(?:\.html?)?$", "", path)
     return stripped.lower()
+
+
+def _series_match_tokens(url: str, title: str) -> list[str]:
+    path_seg = ""
+    segs = [s for s in urlparse(url or "").path.split("/") if s]
+    if segs:
+        path_seg = re.sub(r"\.[a-z0-9]{2,5}$", "", segs[-1], flags=re.IGNORECASE)
+    meta = extract_series_episode_meta(url, title)
+    src = meta.series_name if meta and meta.series_name else path_seg
+    stop = {"ver", "online", "anime", "serie", "series", "episode", "episodio", "cap", "capitulo", "sub", "espanol", "latino", "de", "la", "el", "en", "y"}
+    tokens = [
+        tok.lower()
+        for tok in re.split(r"[^A-Za-z0-9áéíóúñü]+", src)
+        if len(tok) >= 3 and tok.lower() not in stop and not tok.isdigit()
+    ]
+    return tokens
 
 
 def detect_chapters_from_candidates(
@@ -267,8 +568,10 @@ def detect_chapters_from_candidates(
     cur_norm = _normalize_page_url(current_url)
     cur_parsed = urlparse(cur_norm)
     cur_host = cur_parsed.netloc.lower()
-    cur_prefix = _url_slug_prefix(cur_norm)
-    cur_num = _extract_episode_number(cur_norm, current_title)
+    cur_is_index = _is_series_index_url(cur_norm)
+    cur_prefix = "" if cur_is_index else _url_slug_prefix(cur_norm)
+    cur_num = None if cur_is_index else _extract_episode_number(cur_norm, current_title, allow_bare_trailing=True)
+    series_tokens = _series_match_tokens(cur_norm, current_title)
 
     by_norm: dict[str, DetectedChapter] = {}
     if cur_num is not None:
@@ -279,6 +582,8 @@ def detect_chapters_from_candidates(
             is_current=True,
         )
 
+    prefix_counts: dict[str, int] = {}
+    accepted: list[tuple[str, str, int, str, bool]] = []
     for raw_href, raw_text in candidates:
         href = (raw_href or "").strip()
         if not href or href.startswith(("javascript:", "mailto:", "#")):
@@ -291,19 +596,40 @@ def detect_chapters_from_candidates(
             continue
 
         norm = _normalize_page_url(abs_url)
+        if _is_series_index_url(norm):
+            continue
         clean_text = re.sub(r"\s+", " ", (raw_text or "")).strip()
-        ep_num = _extract_episode_number(norm, clean_text)
+        ep_num = _extract_episode_number(norm, clean_text, allow_bare_trailing=True)
         if ep_num is None:
             continue
 
-        # Exigir señal fuerte: palabra clave de episodio/capítulo o mismo prefijo slug que la página actual
+        cand_prefix = _url_slug_prefix(norm)
         has_ep_keyword = bool(
             re.search(r"(?:cap[íi]tulo|cap|episodio|episode|ep|chapter)", f"{norm} {clean_text}", re.IGNORECASE)
         )
-        same_series_slug = bool(cur_prefix and len(cur_prefix) >= 4 and _url_slug_prefix(norm) == cur_prefix)
+        same_series_slug = bool(cur_prefix and len(cur_prefix) >= 4 and cand_prefix == cur_prefix)
         if not (has_ep_keyword or same_series_slug):
             continue
 
+        norm_lower = norm.lower()
+        matches_series = bool(
+            same_series_slug
+            or (series_tokens and all(tok in norm_lower for tok in series_tokens[:2]))
+            or (series_tokens and len(series_tokens) >= 1 and series_tokens[0] in norm_lower and len(series_tokens[0]) >= 5)
+        )
+        accepted.append((norm, abs_url, ep_num, clean_text, matches_series))
+        prefix_counts[cand_prefix] = prefix_counts.get(cand_prefix, 0) + 1
+
+    # Si estamos en una página de índice o episodio, evitar mezclar "Últimos episodios" de otras series
+    filtered = accepted
+    if any(m for _, _, _, _, m in accepted):
+        filtered = [item for item in accepted if item[4]]
+    elif prefix_counts:
+        top_prefix = max(prefix_counts.items(), key=lambda kv: kv[1])[0]
+        if prefix_counts[top_prefix] >= 2:
+            filtered = [item for item in accepted if _url_slug_prefix(item[0]) == top_prefix]
+
+    for norm, abs_url, ep_num, clean_text, _ in filtered:
         label = clean_text or f"Capítulo {ep_num}"
         is_cur = norm == cur_norm
         prev = by_norm.get(norm)
@@ -321,8 +647,119 @@ def detect_chapters_from_candidates(
     )
     if len(chapters) <= 1:
         return chapters
-    # Evitar falsos positivos si hay números repetidos sin relación real (dedup por número si son idénticos)
     return chapters
+
+
+class _LightweightPageParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.title_parts: list[str] = []
+        self.h1_parts: list[str] = []
+        self.og_title: str = ""
+        self.links: list[tuple[str, str]] = []
+        self._in_title = False
+        self._in_h1 = False
+        self._cur_href: str | None = None
+        self._cur_link_text: list[str] = []
+        self._cur_opt_val: str | None = None
+        self._cur_opt_text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "title":
+            self._in_title = True
+        elif t == "h1":
+            self._in_h1 = True
+        elif t == "meta":
+            prop = (attr_map.get("property") or attr_map.get("name") or "").strip().lower()
+            if prop in {"og:title", "twitter:title"} and not self.og_title:
+                self.og_title = attr_map.get("content", "").strip()
+        elif t == "a" and attr_map.get("href"):
+            self._cur_href = attr_map.get("href", "")
+            self._cur_link_text = [attr_map.get("title", "")] if attr_map.get("title") else []
+        elif t == "option" and attr_map.get("value"):
+            val = attr_map.get("value", "").strip()
+            if val.startswith(("http", "/")):
+                self._cur_opt_val = val
+                self._cur_opt_text = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "title":
+            self._in_title = False
+        elif t == "h1":
+            self._in_h1 = False
+        elif t == "a" and self._cur_href is not None:
+            txt = re.sub(r"\s+", " ", " ".join(self._cur_link_text)).strip()
+            self.links.append((self._cur_href, txt))
+            self._cur_href = None
+            self._cur_link_text = []
+        elif t == "option" and self._cur_opt_val is not None:
+            txt = re.sub(r"\s+", " ", " ".join(self._cur_opt_text)).strip()
+            self.links.append((self._cur_opt_val, txt))
+            self._cur_opt_val = None
+            self._cur_opt_text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title_parts.append(data)
+        if self._in_h1:
+            self.h1_parts.append(data)
+        if self._cur_href is not None:
+            self._cur_link_text.append(data)
+        if self._cur_opt_val is not None:
+            self._cur_opt_text.append(data)
+
+
+async def fetch_web_page_context(
+    url: str,
+    url_validator: UrlValidator,
+    timeout_sec: float = 8.0,
+) -> WebPageContext | None:
+    """Obtiene rápidamente título HTML, capítulos y metadatos de serie sin abrir Chromium."""
+    with contextlib.suppress(Exception):
+        safe_url = await url_validator(url)
+        timeout = aiohttp.ClientTimeout(total=timeout_sec, sock_connect=5.0, sock_read=6.0)
+        headers = {
+            "User-Agent": CHROME_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+        }
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            async with session.get(safe_url, allow_redirects=True) as resp:
+                if resp.status >= 400:
+                    return None
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if ctype and "html" not in ctype and "xml" not in ctype and "text/" not in ctype:
+                    return None
+                final_url = str(resp.url)
+                await url_validator(final_url)
+                raw_bytes = await resp.content.read(1_048_576)
+                html_text = raw_bytes.decode("utf-8", errors="replace")
+
+        parser = _LightweightPageParser()
+        with contextlib.suppress(Exception):
+            parser.feed(html_text)
+        raw_title = (
+            "".join(parser.h1_parts).strip()
+            or parser.og_title
+            or "".join(parser.title_parts).strip()
+        )
+        clean_title = _clean_html_title_candidate(raw_title)
+        series_meta = extract_series_episode_meta(final_url, clean_title or raw_title)
+        chapters = detect_chapters_from_candidates(
+            final_url,
+            clean_title or raw_title,
+            parser.links[:600],
+        )
+        return WebPageContext(
+            page_url=final_url,
+            title=clean_title or (series_meta.series_name if series_meta else ""),
+            chapters=chapters,
+            series_meta=series_meta,
+        )
+    return None
 
 
 def parse_episode_range(expr: str, chapters: list[DetectedChapter]) -> list[DetectedChapter]:
@@ -564,11 +1001,14 @@ async def sniff_web_media(
         )
 
         chapters = detect_chapters_from_candidates(final_url, page_title, dom_candidates)
+        series_meta = extract_series_episode_meta(final_url, page_title)
+        clean_t = _clean_html_title_candidate(page_title) or page_title or (series_meta.series_name if series_meta else "video_web")
         return WebSniffResult(
             page_url=final_url,
-            title=page_title or "video_web",
+            title=clean_t,
             streams=streams,
             chapters=chapters,
             cookies=cookies_dict,
             page_headers={"Referer": final_url, "User-Agent": CHROME_UA},
+            series_meta=series_meta,
         )

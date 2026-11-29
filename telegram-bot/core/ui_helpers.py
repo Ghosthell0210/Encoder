@@ -381,6 +381,7 @@ def build_main_config_keyboard(
     over_2gb_mode: str = "auto",
     show_over_2gb: bool = False,
     can_split_over_2gb: bool = True,
+    chapters_count: int = 0,
 ) -> InlineKeyboardMarkup:
     doc_label = "📄 Envío: Doc" if opts.send_as_document else "🎞 Envío: Video"
     rows: list[list[InlineKeyboardButton]] = []
@@ -431,6 +432,16 @@ def build_main_config_keyboard(
         if url_extra_row:
             rows.append(url_extra_row)
 
+        if chapters_count > 1:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"📚 Capítulos de la serie ({chapters_count})",
+                        callback_data=f"cfg:{session_id}:chapters",
+                    )
+                ]
+            )
+
     if show_over_2gb:
         rows.append([_over2gb_button(session_id, over_2gb_mode, can_split_over_2gb)])
 
@@ -474,6 +485,7 @@ def build_url_quality_keyboard(
     over_2gb_mode: str = "auto",
     show_over_2gb: bool = False,
     can_split_over_2gb: bool = True,
+    chapters_count: int = 0,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     chosen = _resolve_selected_url_format(url_info, selected_dl_height)
@@ -517,6 +529,16 @@ def build_url_quality_keyboard(
     )
     if show_over_2gb:
         rows.append([_over2gb_button(session_id, over_2gb_mode, can_split_over_2gb)])
+
+    if chapters_count > 1:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"📚 Capítulos de la serie ({chapters_count})",
+                    callback_data=f"cfg:{session_id}:chapters",
+                )
+            ]
+        )
 
     rows.append(
         [
@@ -1250,6 +1272,7 @@ def build_web_capture_keyboard(
     selected_height: int | None,
     mode_compress: bool,
     chapters_count: int,
+    has_current_video: bool = True,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     q_btns: list[InlineKeyboardButton] = [
@@ -1265,6 +1288,15 @@ def build_web_capture_keyboard(
                 InlineKeyboardButton(
                     f"{mark}{opt.label}",
                     callback_data=f"webcap:{tok}:res:{opt.height}",
+                )
+            )
+    elif not has_current_video:
+        for h_val in (1080, 720, 480):
+            mark = "✓ " if selected_height == h_val else ""
+            q_btns.append(
+                InlineKeyboardButton(
+                    f"{mark}{h_val}p",
+                    callback_data=f"webcap:{tok}:res:{h_val}",
                 )
             )
     for i in range(0, len(q_btns), 3):
@@ -1284,12 +1316,15 @@ def build_web_capture_keyboard(
     )
 
     if chapters_count > 1:
-        rows.append(
-            [
-                InlineKeyboardButton("🎬 Solo este capítulo", callback_data=f"webcap:{tok}:one"),
-                InlineKeyboardButton("🔢 Elegir rango (ej. 2-6)", callback_data=f"webcap:{tok}:range"),
-            ]
+        action_row: list[InlineKeyboardButton] = []
+        if has_current_video:
+            action_row.append(
+                InlineKeyboardButton("🎬 Solo este capítulo", callback_data=f"webcap:{tok}:one")
+            )
+        action_row.append(
+            InlineKeyboardButton("🔢 Elegir rango (ej. 2-6)", callback_data=f"webcap:{tok}:range")
         )
+        rows.append(action_row)
         rows.append(
             [
                 InlineKeyboardButton(
@@ -1298,7 +1333,7 @@ def build_web_capture_keyboard(
                 )
             ]
         )
-    else:
+    elif has_current_video:
         rows.append(
             [
                 InlineKeyboardButton("🚀 Iniciar Captura", callback_data=f"webcap:{tok}:one"),

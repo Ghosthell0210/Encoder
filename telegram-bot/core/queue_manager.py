@@ -93,11 +93,17 @@ from core.uploader import (
     DirectLinkStore,
     _validate_external_url,
     download_from_url,
+    probe_url_info,
     record_livestream,
     upload_large_file,
 )
 from core.user_session import UserSessionManager
-from core.web_sniffer import sniff_web_media
+from core.web_sniffer import (
+    is_playwright_available,
+    sanitize_filename_stem,
+    sniff_web_media,
+    strip_bracketed_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -2640,31 +2646,46 @@ class QueueManager:
             dl_cookies = dict(job.custom_cookies)
 
             if job.needs_web_sniff:
-                job.phase = "Capturando stream web"
-                await updater.update(
-                    f"🌐 **Abriendo Página del Capítulo (Chromium)**\n"
-                    f"`{DIVIDER}`\n"
-                    f"├ **Objetivo:** `{job.filename[:56]}`\n"
-                    f"└ Interceptando stream fresco del reproductor...",
-                    reply_markup=cancel_kb,
-                    force=True,
-                )
-                sniff = await sniff_web_media(job.source_url, _validate_external_url)
-                if not sniff.streams:
-                    raise RuntimeError(
-                        f"No se detectó ningún video reproducible en `{job.filename[:48]}`."
+                resolved_directly = False
+                with contextlib.suppress(Exception):
+                    probe_res = await probe_url_info(
+                        job.source_url,
+                        gofile_token=self.config.gofile_token,
                     )
-                best_stream = sniff.streams[0]
-                chosen_url = best_stream.stream_url
-                if job.download_max_height and best_stream.variants:
-                    matched = [
-                        v for v in best_stream.variants if v.height <= job.download_max_height
-                    ]
-                    chosen_var = matched[0] if matched else best_stream.variants[0]
-                    chosen_url = chosen_var.url
-                dl_url = chosen_url
-                dl_headers = dict(best_stream.headers or sniff.page_headers)
-                dl_cookies = dict(best_stream.cookies or sniff.cookies)
+                    if probe_res.formats or probe_res.is_direct:
+                        resolved_directly = True
+
+                if not resolved_directly:
+                    if not is_playwright_available():
+                        raise RuntimeError(
+                            f"El capítulo `{job.filename[:48]}` requiere navegador headless (Playwright) "
+                            "porque no expone stream directo a yt-dlp."
+                        )
+                    job.phase = "Capturando stream web"
+                    await updater.update(
+                        f"🌐 **Abriendo Página del Capítulo (Chromium)**\n"
+                        f"`{DIVIDER}`\n"
+                        f"├ **Objetivo:** `{job.filename[:56]}`\n"
+                        f"└ Interceptando stream fresco del reproductor...",
+                        reply_markup=cancel_kb,
+                        force=True,
+                    )
+                    sniff = await sniff_web_media(job.source_url, _validate_external_url)
+                    if not sniff.streams:
+                        raise RuntimeError(
+                            f"No se detectó ningún video reproducible en `{job.filename[:48]}`."
+                        )
+                    best_stream = sniff.streams[0]
+                    chosen_url = best_stream.stream_url
+                    if job.download_max_height and best_stream.variants:
+                        matched = [
+                            v for v in best_stream.variants if v.height <= job.download_max_height
+                        ]
+                        chosen_var = matched[0] if matched else best_stream.variants[0]
+                        chosen_url = chosen_var.url
+                    dl_url = chosen_url
+                    dl_headers = dict(best_stream.headers or sniff.page_headers)
+                    dl_cookies = dict(best_stream.cookies or sniff.cookies)
 
             downloaded_path = await download_from_url(
                 url=dl_url,
@@ -2685,21 +2706,34 @@ class QueueManager:
                 custom_headers=dl_headers or None,
                 custom_cookies=dl_cookies or None,
             )
-            # Renombrar si el manifiesto HLS dejó un nombre genérico (ej. master [master].mp4)
-            if (
+            # Aplicar nombre limpio (Serie - S01E01 / sin [id] / evitar nombres genéricos master.mp4)
+            target_stem = ""
+            if job.options.custom_output_name.strip():
+                target_stem = sanitize_filename_stem(job.options.custom_output_name, max_len=110)
+            elif (
                 (job.needs_web_sniff or dl_headers)
                 and job.filename
                 and downloaded_path.stem.lower().startswith(("master", "index", "playlist", "chunklist"))
             ):
-                clean_stem = "".join(
-                    c if c.isalnum() or c in " -_.()[]" else "_" for c in Path(job.filename).stem
-                ).strip(" .")[:84]
-                if clean_stem:
-                    renamed = downloaded_path.with_name(f"{clean_stem}{downloaded_path.suffix}")
-                    if not renamed.exists():
-                        with contextlib.suppress(OSError):
-                            downloaded_path.rename(renamed)
-                            downloaded_path = renamed
+                target_stem = sanitize_filename_stem(
+                    strip_bracketed_id(Path(job.filename).stem),
+                    max_len=110,
+                )
+            else:
+                cleaned_dl_stem = sanitize_filename_stem(
+                    strip_bracketed_id(downloaded_path.stem),
+                    max_len=110,
+                )
+                if cleaned_dl_stem and cleaned_dl_stem != downloaded_path.stem:
+                    target_stem = cleaned_dl_stem
+
+            if target_stem and target_stem != downloaded_path.stem:
+                renamed = downloaded_path.with_name(f"{target_stem}{downloaded_path.suffix}")
+                if not renamed.exists():
+                    with contextlib.suppress(OSError):
+                        downloaded_path.rename(renamed)
+                        downloaded_path = renamed
+            job.filename = downloaded_path.name
             return downloaded_path
 
         assert job.source_message is not None

@@ -74,10 +74,16 @@ from core.uploader import (
 from core.user_session import UserSessionManager
 from core.web_sniffer import (
     DetectedChapter,
+    SeriesEpisodeMeta,
+    WebPageContext,
     WebSniffResult,
+    extract_series_episode_meta,
+    fetch_web_page_context,
     is_playwright_available,
     parse_episode_range,
+    sanitize_filename_stem,
     sniff_web_media,
+    strip_bracketed_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -121,6 +127,8 @@ class DraftSession:
     url_menu_return_to: str = "main"
     media: MediaInfo | None = None
     dedup_key: str = ""
+    chapters: list[DetectedChapter] = field(default_factory=list)
+    series_meta: SeriesEpisodeMeta | None = None
     created_at: float = field(default_factory=time.time)
 
 
@@ -151,12 +159,15 @@ class WebCaptureDraft:
     page_url: str
     title: str
     filename: str
-    url_info: UrlProbeInfo
+    url_info: UrlProbeInfo | None
     sniff_result: WebSniffResult
     selected_height: int | None
     mode_compress: bool
     options: CompressionOptions
     message: Message
+    has_current_video: bool = True
+    series_name: str = ""
+    series_season: int = 1
     dedup_key: str = ""
     created_at: float = field(default_factory=time.time)
 
@@ -684,17 +695,26 @@ def register_user_handlers(
         )
 
     def _build_web_capture_text(draft: WebCaptureDraft) -> str:
-        st0 = draft.sniff_result.streams[0]
-        kind_lbl = {"hls": "HLS (.m3u8)", "dash": "DASH (.mpd)", "direct": "Video Directo"}.get(
-            st0.kind, st0.kind.upper()
-        )
+        st0 = draft.sniff_result.streams[0] if draft.sniff_result.streams else None
+        if st0 is not None:
+            kind_lbl = {"hls": "HLS (.m3u8)", "dash": "DASH (.mpd)", "direct": "Video Directo"}.get(
+                st0.kind, st0.kind.upper()
+            )
+            stream_line = f"├ **Stream:** `{kind_lbl}` (`{len(draft.sniff_result.streams)}` detectados)"
+            header_title = "🌐 **Video Web Capturado (Chromium)**"
+        elif draft.has_current_video:
+            stream_line = "├ **Origen:** `Reproductor web (yt-dlp / Embed)`"
+            header_title = "📚 **Serie y Capítulos Detectados**"
+        else:
+            stream_line = "├ **Origen:** `Página de serie (sin reproductor directo)`"
+            header_title = "📚 **Serie Detectada (Descarga en Lote)**"
         res_lbl = f"{draft.selected_height}p" if draft.selected_height else "Mejor automática"
         mode_lbl = "🎬 Comprimir" if draft.mode_compress else "⬇️ Solo Descargar"
         lines = [
-            "🌐 **Video Web Capturado (Chromium)**",
+            header_title,
             f"`{DIVIDER}`",
             f"├ **Título:** `{draft.title[:62]}`",
-            f"├ **Stream:** `{kind_lbl}` (`{len(draft.sniff_result.streams)}` detectados)",
+            stream_line,
             f"├ **Calidad:** `{res_lbl}` · **Modo:** `{mode_lbl}`",
         ]
         chaps = draft.sniff_result.chapters
@@ -719,7 +739,7 @@ def register_user_handlers(
     ) -> tuple[int, int]:
         queued = 0
         skipped_dup = 0
-        st0 = draft.sniff_result.streams[0]
+        st0 = draft.sniff_result.streams[0] if draft.sniff_result.streams else None
         action_kind: ActionKind = "compress" if draft.mode_compress else "download_only"
         for ch in chapters:
             chap_key = make_canonical_item_key(ch.url)
@@ -727,36 +747,53 @@ def register_user_handlers(
                 skipped_dup += 1
                 continue
 
-            use_cached_sniff = ch.is_current or (
+            is_current_ep = ch.is_current or (
                 make_canonical_item_key(ch.url) == make_canonical_item_key(draft.page_url)
             )
+            use_cached_sniff = is_current_ep and (st0 is not None)
             dl_url = ch.url
             dl_headers: dict[str, str] = {}
             dl_cookies: dict[str, str] = {}
-            needs_sniff = not use_cached_sniff
+            needs_sniff = not (use_cached_sniff or (is_current_ep and draft.url_info is not None))
 
-            if use_cached_sniff:
-                if st0.kind == "direct" and draft.selected_height and draft.selected_height in draft.url_info.variant_urls:
+            if use_cached_sniff and st0 is not None:
+                if (
+                    st0.kind == "direct"
+                    and draft.selected_height
+                    and draft.url_info is not None
+                    and draft.selected_height in draft.url_info.variant_urls
+                ):
                     dl_url = draft.url_info.variant_urls[draft.selected_height]
                 else:
                     dl_url = st0.stream_url
-                dl_headers = dict(draft.url_info.custom_headers)
-                dl_cookies = dict(draft.url_info.custom_cookies)
+                if draft.url_info is not None:
+                    dl_headers = dict(draft.url_info.custom_headers)
+                    dl_cookies = dict(draft.url_info.custom_cookies)
 
-            ep_label = f"Cap_{ch.number:02d}" if ch.number is not None else "Capitulo"
-            clean_title = "".join(
-                c if c.isalnum() or c in " -_.()[]" else "_" for c in (ch.title or draft.title)
-            ).strip(" .")
-            if ep_label.lower().replace("_", " ") not in clean_title.lower():
-                fname = f"{clean_title[:56]}_{ep_label}.mp4" if clean_title else f"{ep_label}.mp4"
+            ch_meta = extract_series_episode_meta(
+                page_url=ch.url,
+                html_title=ch.title,
+                fallback_series=draft.series_name or draft.title,
+                fallback_season=draft.series_season,
+            )
+            if ch_meta and ch_meta.formatted_stem:
+                clean_stem = ch_meta.formatted_stem
             else:
-                fname = f"{clean_title[:70]}.mp4" if clean_title else f"{ep_label}.mp4"
+                ep_num_tag = f"S{max(1, draft.series_season):02d}E{ch.number:02d}" if ch.number is not None else "Capitulo"
+                base_clean = sanitize_filename_stem(
+                    strip_bracketed_id(draft.series_name or ch.title or draft.title),
+                    max_len=84,
+                )
+                clean_stem = f"{base_clean} - {ep_num_tag}" if base_clean else ep_num_tag
+            fname = f"{clean_stem}.mp4"
+            ch_opts = draft.options.clone()
+            ch_opts.custom_output_name = clean_stem
 
             job_id = secrets.token_hex(4)
             st_msg = await reply_target.reply_text(
                 f"📚 **Capítulo En Cola · `{job_id}`**\n"
                 f"`{DIVIDER}`\n"
-                f"├ **Capítulo:** `{ch.title[:56]}`\n"
+                f"├ **Archivo:** `{fname[:56]}`\n"
                 f"└ **Modo:** `{'Comprimir' if draft.mode_compress else 'Solo Descargar'}` · "
                 f"`{f'{draft.selected_height}p' if draft.selected_height else 'Mejor auto'}`",
                 reply_markup=build_job_cancel_keyboard(job_id),
@@ -768,10 +805,10 @@ def register_user_handlers(
                 chat_id=draft.chat_id,
                 status_message=st_msg,
                 filename=fname,
-                options=draft.options.clone(),
+                options=ch_opts,
                 source_url=dl_url,
                 download_max_height=draft.selected_height,
-                expected_size=st0.size_bytes or (450 * 1024 * 1024),
+                expected_size=(st0.size_bytes if st0 and is_current_ep else None) or (450 * 1024 * 1024),
                 action_kind=action_kind,
                 expect_video=True,
                 custom_headers=dl_headers,
@@ -845,13 +882,30 @@ def register_user_handlers(
 
         raw_name = Path(parsed.path).name or "video_enlace.mp4"
         maybe_non_video = is_non_video_filename(raw_name) or (identify_file_host(url_text) is not None)
+        page_ctx: WebPageContext | None = None
+        if not maybe_non_video:
+            page_ctx = await fetch_web_page_context(url_text, _validate_external_url)
 
-        if auto_mode and not is_leech and not maybe_non_video:
+        early_series = (
+            page_ctx.series_meta
+            if page_ctx and page_ctx.series_meta
+            else extract_series_episode_meta(url_text, page_ctx.title if page_ctx else "")
+        )
+        is_series_batch_page = bool(
+            page_ctx and len(page_ctx.chapters) > 1 and (early_series is None or early_series.episode is None)
+        )
+
+        if auto_mode and not is_leech and not maybe_non_video and not is_series_batch_page:
+            auto_name = raw_name
+            if early_series and early_series.episode is not None and early_series.formatted_stem:
+                ext = Path(raw_name).suffix if Path(raw_name).suffix.lower() in VIDEO_EXTENSIONS else ".mp4"
+                auto_name = f"{early_series.formatted_stem}{ext}"
+                opts.custom_output_name = early_series.formatted_stem
             await _enqueue_auto_job(
                 message=message,
                 user_id=user_id,
                 user_label=user_label,
-                filename=raw_name,
+                filename=auto_name,
                 file_size=None,
                 opts=opts,
                 source_url=url_text,
@@ -961,18 +1015,28 @@ def register_user_handlers(
                 )
             return
 
-        # Fallback a navegador headless Chromium (Playwright) para páginas de streaming JS / capítulos
-        should_sniff = (
-            (url_info is None and not maybe_non_video)
-            or (url_info is not None and not url_info.is_direct and not url_info.formats)
+        series_meta = (
+            page_ctx.series_meta
+            if page_ctx and page_ctx.series_meta
+            else extract_series_episode_meta(
+                url_text,
+                (page_ctx.title if page_ctx and page_ctx.title else (url_info.title if url_info else "")),
+            )
         )
-        if should_sniff and is_playwright_available():
+        detected_chapters: list[DetectedChapter] = list(page_ctx.chapters) if page_ctx else []
+
+        # Fallback a navegador headless Chromium (Playwright) o vista de serie por capítulos
+        has_probe_video = bool(
+            url_info is not None and (url_info.is_direct or url_info.formats)
+        )
+        should_sniff = not maybe_non_video and not has_probe_video
+        sniff_res: WebSniffResult | None = None
+        if should_sniff and is_playwright_available() and len(detected_chapters) <= 1:
             with contextlib.suppress(Exception):
                 await probe_msg.edit_text(
                     "🌐 **Abriendo página en Chromium headless...**\n"
                     "Detectando streams (`.m3u8`/`.mp4`), calidades y capítulos disponibles..."
                 )
-            sniff_res: WebSniffResult | None = None
             try:
                 sniff_res = await sniff_web_media(url_text, _validate_external_url)
             except Exception as exc:
@@ -980,7 +1044,22 @@ def register_user_handlers(
                 if not probe_err:
                     probe_err = str(exc)
 
-            if sniff_res and sniff_res.streams:
+        if sniff_res and len(sniff_res.chapters) > len(detected_chapters):
+            detected_chapters = list(sniff_res.chapters)
+        if sniff_res and sniff_res.series_meta and (series_meta is None or series_meta.episode is None):
+            series_meta = sniff_res.series_meta
+
+        has_sniff_streams = bool(sniff_res and sniff_res.streams)
+        if has_sniff_streams or (not has_probe_video and len(detected_chapters) > 1):
+            web_info: UrlProbeInfo | None = None
+            sel_h: int | None = None
+            raw_web_title = (
+                (sniff_res.title if sniff_res else "")
+                or (page_ctx.title if page_ctx else "")
+                or (series_meta.series_name if series_meta else "")
+                or raw_name
+            )
+            if has_sniff_streams and sniff_res is not None:
                 best_st = sniff_res.streams[0]
                 fmt_opts = [
                     UrlFormatOption(
@@ -994,12 +1073,14 @@ def register_user_handlers(
                     for v in best_st.variants
                 ]
                 var_map = {v.height: v.url for v in best_st.variants}
-                clean_stem = "".join(
-                    c if c.isalnum() or c in " -_.()[]" else "_" for c in (sniff_res.title or raw_name)
-                ).strip(" .")[:80] or "video_web"
+                if series_meta and series_meta.formatted_stem:
+                    clean_stem = series_meta.formatted_stem
+                    opts.custom_output_name = clean_stem
+                else:
+                    clean_stem = sanitize_filename_stem(strip_bracketed_id(raw_web_title), max_len=90) or "video_web"
                 web_info = UrlProbeInfo(
                     url=best_st.stream_url,
-                    title=sniff_res.title,
+                    title=clean_stem,
                     filename=f"{clean_stem}.mp4",
                     duration=None,
                     is_direct=(best_st.kind == "direct"),
@@ -1010,52 +1091,82 @@ def register_user_handlers(
                     variant_urls=var_map,
                     sniffer_used=True,
                 )
-                sel_h: int | None = fmt_opts[0].height if fmt_opts else None
+                sel_h = fmt_opts[0].height if fmt_opts else None
                 if opts.max_height and fmt_opts:
                     for f in fmt_opts:
                         if f.height <= opts.max_height:
                             sel_h = f.height
                             break
-                tok = secrets.token_hex(5)
-                web_d = WebCaptureDraft(
-                    token=tok,
-                    user_id=user_id,
-                    user_label=user_label,
-                    chat_id=message.chat.id,
-                    page_url=sniff_res.page_url,
-                    title=sniff_res.title,
-                    filename=web_info.filename,
-                    url_info=web_info,
-                    sniff_result=sniff_res,
-                    selected_height=sel_h,
-                    mode_compress=not is_leech,
-                    options=opts,
-                    message=probe_msg,
-                    dedup_key=make_canonical_item_key(sniff_res.page_url),
+            else:
+                clean_stem = (
+                    series_meta.formatted_stem
+                    if series_meta and series_meta.formatted_stem
+                    else sanitize_filename_stem(strip_bracketed_id(raw_web_title), max_len=90) or "Serie"
                 )
-                web_drafts[tok] = web_d
-                with contextlib.suppress(Exception):
-                    await probe_msg.edit_text(
-                        _build_web_capture_text(web_d),
-                        reply_markup=build_web_capture_keyboard(
-                            tok=tok,
-                            url_info=web_info,
-                            selected_height=web_d.selected_height,
-                            mode_compress=web_d.mode_compress,
-                            chapters_count=len(sniff_res.chapters),
-                        ),
+                sel_h = opts.max_height
+                if sniff_res is None:
+                    sniff_res = WebSniffResult(
+                        page_url=page_ctx.page_url if page_ctx else url_text,
+                        title=clean_stem,
+                        streams=[],
+                        chapters=detected_chapters,
+                        series_meta=series_meta,
                     )
-                return
+
+            tok = secrets.token_hex(5)
+            eff_page_url = sniff_res.page_url if sniff_res else (page_ctx.page_url if page_ctx else url_text)
+            web_d = WebCaptureDraft(
+                token=tok,
+                user_id=user_id,
+                user_label=user_label,
+                chat_id=message.chat.id,
+                page_url=eff_page_url,
+                title=clean_stem,
+                filename=f"{clean_stem}.mp4",
+                url_info=web_info,
+                sniff_result=sniff_res,
+                selected_height=sel_h,
+                mode_compress=not is_leech,
+                options=opts,
+                message=probe_msg,
+                has_current_video=has_sniff_streams,
+                series_name=(series_meta.series_name if series_meta else clean_stem),
+                series_season=(series_meta.season if series_meta else 1),
+                dedup_key=make_canonical_item_key(eff_page_url),
+            )
+            web_drafts[tok] = web_d
+            with contextlib.suppress(Exception):
+                await probe_msg.edit_text(
+                    _build_web_capture_text(web_d),
+                    reply_markup=build_web_capture_keyboard(
+                        tok=tok,
+                        url_info=web_info,
+                        selected_height=web_d.selected_height,
+                        mode_compress=web_d.mode_compress,
+                        chapters_count=len(detected_chapters),
+                        has_current_video=has_sniff_streams,
+                    ),
+                )
+            return
 
         sel_height: int | None = None
         file_size: int | None = None
         duration: float | None = None
         width: int | None = None
         height: int | None = None
-        final_name = raw_name
+        final_name = strip_bracketed_id(raw_name) or raw_name
 
         if url_info is not None:
-            final_name = url_info.filename or raw_name
+            base_url_fname = strip_bracketed_id(url_info.filename or raw_name) or raw_name
+            final_name = base_url_fname
+            if series_meta and series_meta.episode is not None and series_meta.formatted_stem:
+                ext = Path(base_url_fname).suffix
+                if not ext or ext.lower() not in VIDEO_EXTENSIONS:
+                    ext = ".mp4"
+                final_name = f"{series_meta.formatted_stem}{ext}"
+                opts.custom_output_name = series_meta.formatted_stem
+                url_info.title = series_meta.formatted_stem
+                url_info.filename = final_name
             duration = url_info.duration
             if url_info.formats:
                 chosen_fmt = url_info.formats[0]
@@ -1216,6 +1327,7 @@ def register_user_handlers(
                 over_2gb_mode=initial_over_2gb,
                 show_over_2gb=show_over_2gb,
                 can_split_over_2gb=can_split_over_2gb,
+                chapters_count=len(detected_chapters),
             )
         else:
             kb = build_main_config_keyboard(
@@ -1227,6 +1339,7 @@ def register_user_handlers(
                 over_2gb_mode=initial_over_2gb,
                 show_over_2gb=show_over_2gb,
                 can_split_over_2gb=can_split_over_2gb,
+                chapters_count=len(detected_chapters),
             )
         with contextlib.suppress(Exception):
             await probe_msg.edit_text(summary, reply_markup=kb)
@@ -1249,6 +1362,8 @@ def register_user_handlers(
             over_2gb_mode=initial_over_2gb,
             url_menu_return_to="dl_menu" if is_leech else "main",
             dedup_key=dedup_key,
+            chapters=detected_chapters,
+            series_meta=series_meta,
         )
 
     # ── Comandos informativos, perfil y accesos rápidos (/mediainfo, /ss) ────
@@ -2141,6 +2256,7 @@ def register_user_handlers(
                 over_2gb_mode=effective_over_2gb,
                 show_over_2gb=show_over_2gb,
                 can_split_over_2gb=can_split_over_2gb,
+                chapters_count=len(session.chapters),
             )
         else:
             kb = build_main_config_keyboard(
@@ -2154,6 +2270,7 @@ def register_user_handlers(
                 over_2gb_mode=effective_over_2gb,
                 show_over_2gb=show_over_2gb,
                 can_split_over_2gb=can_split_over_2gb,
+                chapters_count=len(session.chapters),
             )
 
         with contextlib.suppress(Exception):
@@ -2185,6 +2302,61 @@ def register_user_handlers(
         if action in {"main", "presets", "advanced", "target", "tracks", "extras", "tools", "dl_menu", "aud_menu"}:
             await query.answer()
             await _refresh_session_message(session, view=action)
+            return
+
+        if action == "chapters":
+            if not session.chapters or len(session.chapters) <= 1 or not session.source_url:
+                await query.answer("No se detectaron múltiples capítulos en esta página.", show_alert=True)
+                return
+            sessions.pop(sid, None)
+            awaiting_input.pop(session.user_id, None)
+            tok = secrets.token_hex(5)
+            series_nm = (
+                session.series_meta.series_name
+                if session.series_meta and session.series_meta.series_name
+                else sanitize_filename_stem(Path(session.filename).stem, max_len=84)
+            )
+            series_s = session.series_meta.season if session.series_meta else 1
+            sniff_stub = WebSniffResult(
+                page_url=session.source_url,
+                title=series_nm or session.filename,
+                streams=[],
+                chapters=session.chapters,
+                series_meta=session.series_meta,
+            )
+            web_d = WebCaptureDraft(
+                token=tok,
+                user_id=session.user_id,
+                user_label=session.user_label,
+                chat_id=session.chat_id,
+                page_url=session.source_url,
+                title=series_nm or session.filename,
+                filename=session.filename,
+                url_info=session.url_info,
+                sniff_result=sniff_stub,
+                selected_height=session.download_max_height,
+                mode_compress=(session.url_menu_return_to != "dl_menu"),
+                options=session.options,
+                message=session.config_message,
+                has_current_video=True,
+                series_name=series_nm,
+                series_season=series_s,
+                dedup_key=session.dedup_key,
+            )
+            web_drafts[tok] = web_d
+            await query.answer(f"{len(session.chapters)} capítulos disponibles")
+            with contextlib.suppress(Exception):
+                await session.config_message.edit_text(
+                    _build_web_capture_text(web_d),
+                    reply_markup=build_web_capture_keyboard(
+                        tok=tok,
+                        url_info=web_d.url_info,
+                        selected_height=web_d.selected_height,
+                        mode_compress=web_d.mode_compress,
+                        chapters_count=len(web_d.sniff_result.chapters),
+                        has_current_video=True,
+                    ),
+                )
             return
 
         if action == "set_dl_res" and len(parts) >= 4:
@@ -3736,6 +3908,7 @@ def register_user_handlers(
                         draft.selected_height,
                         draft.mode_compress,
                         len(draft.sniff_result.chapters),
+                        has_current_video=draft.has_current_video,
                     ),
                 )
             return
@@ -3752,6 +3925,7 @@ def register_user_handlers(
                         draft.selected_height,
                         draft.mode_compress,
                         len(draft.sniff_result.chapters),
+                        has_current_video=draft.has_current_video,
                     ),
                 )
             return
@@ -3766,13 +3940,28 @@ def register_user_handlers(
             return
 
         if action == "one":
+            st0 = draft.sniff_result.streams[0] if draft.sniff_result.streams else None
+            if st0 is None and not draft.has_current_video:
+                await query.answer("Esta página es una lista de serie; elige Todos o un Rango.", show_alert=True)
+                return
             web_drafts.pop(tok, None)
-            st0 = draft.sniff_result.streams[0]
-            dl_url = st0.stream_url
-            if st0.kind == "direct" and draft.selected_height and draft.selected_height in draft.url_info.variant_urls:
+            dl_url = st0.stream_url if st0 is not None else draft.page_url
+            if (
+                st0 is not None
+                and st0.kind == "direct"
+                and draft.selected_height
+                and draft.url_info is not None
+                and draft.selected_height in draft.url_info.variant_urls
+            ):
                 dl_url = draft.url_info.variant_urls[draft.selected_height]
             act_kind: ActionKind = "compress" if draft.mode_compress else "download_only"
             job_id = secrets.token_hex(4)
+            one_opts = draft.options.clone()
+            if not one_opts.custom_output_name and draft.filename:
+                one_opts.custom_output_name = sanitize_filename_stem(
+                    strip_bracketed_id(Path(draft.filename).stem),
+                    max_len=110,
+                )
             job = CompressionJob(
                 job_id=job_id,
                 user_id=draft.user_id,
@@ -3780,14 +3969,14 @@ def register_user_handlers(
                 chat_id=draft.chat_id,
                 status_message=draft.message,
                 filename=draft.filename,
-                options=draft.options.clone(),
+                options=one_opts,
                 source_url=dl_url,
                 download_max_height=draft.selected_height,
-                expected_size=st0.size_bytes or (450 * 1024 * 1024),
+                expected_size=(st0.size_bytes if st0 is not None else None) or (450 * 1024 * 1024),
                 action_kind=act_kind,
                 expect_video=True,
-                custom_headers=dict(draft.url_info.custom_headers),
-                custom_cookies=dict(draft.url_info.custom_cookies),
+                custom_headers=dict(draft.url_info.custom_headers) if draft.url_info else {},
+                custom_cookies=dict(draft.url_info.custom_cookies) if draft.url_info else {},
                 dedup_key=draft.dedup_key,
             )
             pos = await queue_mgr.enqueue(job)

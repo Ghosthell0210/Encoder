@@ -279,7 +279,7 @@ class TestFormatExprAndHttpResume(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("-S", captured_extra_args)
         idx = captured_extra_args.index("-S")
-        self.assertEqual(captured_extra_args[idx + 1], "res,fps")
+        self.assertEqual(captured_extra_args[idx + 1], "res,fps,vcodec:vp9")
 
     async def test_incomplete_http_download_retries_with_range_and_reports_exact_message(self) -> None:
         # 1) Si logra completar en el segundo intento usando resume_offset, termina con éxito.
