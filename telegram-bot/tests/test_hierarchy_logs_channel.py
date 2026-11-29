@@ -716,6 +716,7 @@ class TestBatchAndDownloadOptimizations(unittest.IsolatedAsyncioTestCase):
                 options=CompressionOptions(),
                 source_url=ep_url,
                 needs_web_sniff=True,
+                custom_headers={"Referer": ep_url},
                 action_kind="download_only",
             )
             direct_file = job_dir / "ep6.mp4"
@@ -734,7 +735,7 @@ class TestBatchAndDownloadOptimizations(unittest.IsolatedAsyncioTestCase):
             mock_sniff.assert_not_awaited()
             mock_dl.assert_awaited_once()
 
-            # Caso 2: falla descarga directa -> cae a sniff_web_media y reintenta con stream capturado
+            # Caso 2: needs_web_sniff=True -> sniffs upfront and downloads sniffed stream successfully
             job2 = queue_manager.CompressionJob(
                 job_id="opt2",
                 user_id=100,
@@ -766,19 +767,17 @@ class TestBatchAndDownloadOptimizations(unittest.IsolatedAsyncioTestCase):
                 patch.object(
                     queue_manager,
                     "download_from_url",
-                    AsyncMock(side_effect=[RuntimeError("no extractor"), sniffed_file]),
+                    AsyncMock(return_value=sniffed_file),
                 ) as mock_dl2,
                 patch.object(queue_manager, "sniff_web_media", AsyncMock(return_value=sniff_res)) as mock_sniff2,
                 patch.object(queue_manager, "is_playwright_available", return_value=True),
             ):
                 res2 = await qm._perform_download(job2, job_dir, updater, None)
-
             mock_probe2.assert_not_awaited()
             mock_sniff2.assert_awaited_once()
-            self.assertEqual(mock_dl2.call_count, 2)
-            self.assertEqual(mock_dl2.call_args_list[1].kwargs["url"], "https://cdn.example/ep7.m3u8")
+            mock_dl2.assert_awaited_once()
+            self.assertEqual(mock_dl2.call_args.kwargs["url"], "https://cdn.example/ep7.m3u8")
             self.assertEqual(res2.name, "Alquimia Suprema - S02E07.mp4")
-
     async def test_batch_webcap_all_does_not_skip_previously_processed_chapters(self) -> None:
         callbacks: list[tuple[object, object]] = []
 

@@ -2807,6 +2807,38 @@ class QueueManager:
                     custom_cookies=target_cookies or None,
                 )
 
+            if job.needs_web_sniff and not dl_headers:
+                if not is_playwright_available():
+                    raise RuntimeError(
+                        f"El capítulo `{job.filename[:48]}` requiere navegador headless (Playwright) "
+                        "porque no expone stream directo a yt-dlp."
+                    )
+                job.phase = "Capturando stream web"
+                await updater.update(
+                    f"🌐 **Abriendo Página del Capítulo (Chromium)**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Objetivo:** `{job.filename[:56]}`\n"
+                    f"└ Interceptando stream fresco del reproductor...",
+                    reply_markup=cancel_kb,
+                    force=True,
+                )
+                sniff = await sniff_web_media(job.source_url, _validate_external_url)
+                if not sniff.streams:
+                    raise RuntimeError(
+                        f"No se detectó ningún video reproducible en `{job.filename[:48]}`."
+                    )
+                best_stream = sniff.streams[0]
+                chosen_url = best_stream.stream_url
+                if job.download_max_height and best_stream.variants:
+                    matched = [
+                        v for v in best_stream.variants if v.height <= job.download_max_height
+                    ]
+                    chosen_var = matched[0] if matched else best_stream.variants[0]
+                    chosen_url = chosen_var.url
+                dl_url = chosen_url
+                dl_headers = dict(best_stream.headers or sniff.page_headers)
+                dl_cookies = dict(best_stream.cookies or sniff.cookies)
+
             try:
                 downloaded_path = await _run_download(dl_url, dl_headers, dl_cookies)
             except (JobCancelledError, asyncio.CancelledError):
@@ -2822,7 +2854,7 @@ class QueueManager:
                     raise
 
                 logger.info(
-                    "Descarga directa yt-dlp falló para %s (%s); interceptando stream con Chromium...",
+                    "Descarga directa yt-dlp falló para %s (%s); reintentando con Chromium...",
                     job.filename[:48] or job.job_id,
                     str(direct_exc)[:120],
                 )
