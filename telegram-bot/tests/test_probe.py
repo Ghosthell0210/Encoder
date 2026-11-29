@@ -19,12 +19,12 @@ if str(BOT_ROOT) not in sys.path:
 
 def _install_optional_stubs() -> None:
     """Permite ejecutar las pruebas con Python estándar aunque falten dependencias opcionales."""
-    if importlib.util.find_spec("dotenv") is None and "dotenv" not in sys.modules:
+    if "dotenv" not in sys.modules and importlib.util.find_spec("dotenv") is None:
         dotenv_mod = types.ModuleType("dotenv")
         dotenv_mod.load_dotenv = lambda *args, **kwargs: False  # type: ignore[attr-defined]
         sys.modules["dotenv"] = dotenv_mod
 
-    if importlib.util.find_spec("aiohttp") is None and "aiohttp" not in sys.modules:
+    if "aiohttp" not in sys.modules and importlib.util.find_spec("aiohttp") is None:
         aiohttp_mod = types.ModuleType("aiohttp")
 
         class _ClientTimeout:
@@ -55,7 +55,7 @@ def _install_optional_stubs() -> None:
         sys.modules["aiohttp"] = aiohttp_mod
         sys.modules["aiohttp.web"] = web_mod
 
-    if importlib.util.find_spec("hydrogram") is None and "hydrogram" not in sys.modules:
+    if "hydrogram" not in sys.modules and importlib.util.find_spec("hydrogram") is None:
         hydro_mod = types.ModuleType("hydrogram")
         hydro_mod.Client = object  # type: ignore[attr-defined]
 
@@ -104,6 +104,7 @@ def _install_optional_stubs() -> None:
         errors_mod.AuthBytesInvalid = type("AuthBytesInvalid", (Exception,), {})  # type: ignore[attr-defined]
         errors_mod.FileMigrate = type("FileMigrate", (Exception,), {})  # type: ignore[attr-defined]
         errors_mod.FloodWait = _FloodWait  # type: ignore[attr-defined]
+        errors_mod.MessageNotModified = type("MessageNotModified", (Exception,), {})  # type: ignore[attr-defined]
 
         file_id_mod = types.ModuleType("hydrogram.file_id")
         file_id_mod.FileId = object  # type: ignore[attr-defined]

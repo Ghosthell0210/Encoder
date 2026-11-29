@@ -16,18 +16,18 @@ if str(BOT_ROOT) not in sys.path:
 
 
 def _install_stubs() -> None:
-    if importlib.util.find_spec("dotenv") is None and "dotenv" not in sys.modules:
+    if "dotenv" not in sys.modules and importlib.util.find_spec("dotenv") is None:
         dotenv_mod = types.ModuleType("dotenv")
         dotenv_mod.load_dotenv = lambda *args, **kwargs: False  # type: ignore[attr-defined]
         sys.modules["dotenv"] = dotenv_mod
 
-    if importlib.util.find_spec("aiosqlite") is None and "aiosqlite" not in sys.modules:
+    if "aiosqlite" not in sys.modules and importlib.util.find_spec("aiosqlite") is None:
         aiosqlite_mod = types.ModuleType("aiosqlite")
         aiosqlite_mod.Connection = object  # type: ignore[attr-defined]
         aiosqlite_mod.Row = object  # type: ignore[attr-defined]
         sys.modules["aiosqlite"] = aiosqlite_mod
 
-    if importlib.util.find_spec("aiohttp") is None and "aiohttp" not in sys.modules:
+    if "aiohttp" not in sys.modules and importlib.util.find_spec("aiohttp") is None:
         aiohttp_mod = types.ModuleType("aiohttp")
 
         class _ClientTimeout:
@@ -57,7 +57,7 @@ def _install_stubs() -> None:
         sys.modules["aiohttp"] = aiohttp_mod
         sys.modules["aiohttp.web"] = web_mod
 
-    if importlib.util.find_spec("hydrogram") is None and "hydrogram" not in sys.modules:
+    if "hydrogram" not in sys.modules and importlib.util.find_spec("hydrogram") is None:
         hydro_mod = types.ModuleType("hydrogram")
         hydro_mod.Client = object  # type: ignore[attr-defined]
 

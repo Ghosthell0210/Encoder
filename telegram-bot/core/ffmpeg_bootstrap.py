@@ -31,6 +31,7 @@ _YTDLP_LOCK = threading.Lock()
 _CURL_CFFI_LOCK = threading.Lock()
 _7ZZ_LOCK = threading.Lock()
 _LIBTORRENT_LOCK = threading.Lock()
+_PLAYWRIGHT_LOCK = threading.Lock()
 
 SEVENZIP_GITHUB_LATEST_API = "https://api.github.com/repos/ip7z/7zip/releases/latest"
 SEVENZIP_DOWNLOAD_PAGE = "https://www.7-zip.org/download.html"
@@ -485,4 +486,109 @@ def ensure_libtorrent() -> bool:
 
         logger.warning("No se pudo auto-instalar libtorrent; magnet/torrent requerirá instalar libtorrent.")
         return False
+
+
+def has_playwright() -> bool:
+    """Indica si la librería playwright está importable en el entorno Python."""
+    return importlib.util.find_spec("playwright") is not None
+
+
+def has_playwright_chromium() -> bool:
+    """Indica si el binario de Chromium está instalado en la ruta de Playwright."""
+    if not has_playwright():
+        return False
+    pw_path = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or ("/home/container/.playwright" if Path("/home/container").exists() else str(Path(__file__).resolve().parent.parent / ".playwright")))
+    if not pw_path.exists():
+        return False
+    for candidate in pw_path.rglob("chrome"):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return True
+    return any(pw_path.glob("chromium*"))
+
+
+def ensure_playwright() -> bool:
+    """Instala automáticamente la librería playwright vía pip sin root si falta en el entorno."""
+    if has_playwright():
+        return True
+
+    with _PLAYWRIGHT_LOCK:
+        if has_playwright():
+            return True
+
+        logger.info("Playwright no encontrado; instalando automáticamente vía pip...")
+        pip_attempts = [
+            [sys.executable, "-m", "pip", "install", "--quiet", "--upgrade", "playwright"],
+            [sys.executable, "-m", "pip", "install", "--quiet", "--upgrade", "--prefix", ".local", "playwright"],
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--quiet",
+                "--upgrade",
+                "--break-system-packages",
+                "playwright",
+            ],
+            [sys.executable, "-m", "pip", "install", "--quiet", "--upgrade", "--user", "playwright"],
+        ]
+        for pip_cmd in pip_attempts:
+            try:
+                res = subprocess.run(
+                    pip_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=240,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    importlib.invalidate_caches()
+                    if has_playwright():
+                        logger.info("Playwright instalado automáticamente vía pip.")
+                        return True
+            except Exception as exc:
+                logger.debug("Intento pip para playwright falló: %s", exc)
+
+        logger.warning("No se pudo auto-instalar playwright.")
+        return False
+
+
+def ensure_playwright_chromium() -> bool:
+    """Verifica e instala Chromium en PLAYWRIGHT_BROWSERS_PATH evitando errores de espacio en /tmp."""
+    if not ensure_playwright():
+        return False
+    if has_playwright_chromium():
+        return True
+
+    with _PLAYWRIGHT_LOCK:
+        if has_playwright_chromium():
+            return True
+
+        pw_base = Path("/home/container") if Path("/home/container").exists() else Path(__file__).resolve().parent.parent
+        pw_dir = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(pw_base / ".playwright"))
+        tmp_dir = Path(os.environ.get("TMPDIR") or str(pw_base / "tmp"))
+        pw_dir.mkdir(parents=True, exist_ok=True)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        logger.info("Instalando Chromium para Playwright en %s (TMPDIR=%s)...", pw_dir, tmp_dir)
+        env = os.environ.copy()
+        env["PLAYWRIGHT_BROWSERS_PATH"] = str(pw_dir)
+        env["TMPDIR"] = str(tmp_dir)
+        try:
+            res = subprocess.run(
+                [sys.executable, "-m", "playwright", "install", "chromium"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=360,
+                check=False,
+                env=env,
+            )
+            if res.returncode == 0 or has_playwright_chromium():
+                logger.info("Chromium headless instalado con éxito en %s.", pw_dir)
+                return True
+            err_msg = res.stderr.decode("utf-8", errors="replace").strip()
+            logger.warning("Instalación de Chromium falló: %s", err_msg[:250])
+        except Exception as exc:
+            logger.warning("Error ejecutando playwright install chromium: %s", exc)
+
+        return has_playwright_chromium()
 

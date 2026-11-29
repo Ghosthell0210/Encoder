@@ -11,9 +11,26 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from pathlib import Path
 import shutil
 import signal
 import sys
+import tempfile
+
+# Configuración de temporales y caché para entornos Pterodactyl / panel.plugged.host
+# Previene 'No space left on device' en /tmp (tmpfs) redirigiendo temporales y navegadores al disco del contenedor
+_CONTAINER_BASE = Path("/home/container") if Path("/home/container").exists() else Path(__file__).resolve().parent
+_CONTAINER_TMP = Path(os.environ.get("TMPDIR") or ("/home/container/tmp" if Path("/home/container").exists() else str(_CONTAINER_BASE / "tmp")))
+_CONTAINER_PW = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or ("/home/container/.playwright" if Path("/home/container").exists() else str(_CONTAINER_BASE / ".playwright")))
+
+_CONTAINER_TMP.mkdir(parents=True, exist_ok=True)
+_CONTAINER_PW.mkdir(parents=True, exist_ok=True)
+
+os.environ["TMPDIR"] = str(_CONTAINER_TMP)
+os.environ["TEMP"] = str(_CONTAINER_TMP)
+os.environ["TMP"] = str(_CONTAINER_TMP)
+os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(_CONTAINER_PW)
+tempfile.tempdir = str(_CONTAINER_TMP)
 
 # Compatibilidad Python 3.11–3.14 sin DeprecationWarning antes de importar hydrogram
 _MAIN_LOOP = asyncio.new_event_loop()

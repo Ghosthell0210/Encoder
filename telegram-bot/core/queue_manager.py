@@ -9,6 +9,7 @@ re-compresión en 1 toque a 1900 MB (2-Pass).
 
 from __future__ import annotations
 
+import aiohttp
 import asyncio
 import contextlib
 import gc
@@ -48,7 +49,7 @@ from core.ffmpeg_engine import (
     compress_video,
     extract_thumbnail,
 )
-from core.host_extractors import ResolvedHostDownload
+from core.host_extractors import CHROME_UA, ResolvedHostDownload
 from core.job_log_capture import JobIssueCollector, start_job_capture, stop_job_capture
 from core.logger_setup import read_last_log_lines  # noqa: F401
 from core.media_probe import (
@@ -2807,38 +2808,7 @@ class QueueManager:
                     custom_cookies=target_cookies or None,
                 )
 
-            if job.needs_web_sniff and not dl_headers:
-                if not is_playwright_available():
-                    raise RuntimeError(
-                        f"El capítulo `{job.filename[:48]}` requiere navegador headless (Playwright) "
-                        "porque no expone stream directo a yt-dlp."
-                    )
-                job.phase = "Capturando stream web"
-                await updater.update(
-                    f"🌐 **Abriendo Página del Capítulo (Chromium)**\n"
-                    f"`{DIVIDER}`\n"
-                    f"├ **Objetivo:** `{job.filename[:56]}`\n"
-                    f"└ Interceptando stream fresco del reproductor...",
-                    reply_markup=cancel_kb,
-                    force=True,
-                )
-                sniff = await sniff_web_media(job.source_url, _validate_external_url)
-                if not sniff.streams:
-                    raise RuntimeError(
-                        f"No se detectó ningún video reproducible en `{job.filename[:48]}`."
-                    )
-                best_stream = sniff.streams[0]
-                chosen_url = best_stream.stream_url
-                if job.download_max_height and best_stream.variants:
-                    matched = [
-                        v for v in best_stream.variants if v.height <= job.download_max_height
-                    ]
-                    chosen_var = matched[0] if matched else best_stream.variants[0]
-                    chosen_url = chosen_var.url
-                dl_url = chosen_url
-                dl_headers = dict(best_stream.headers or sniff.page_headers)
-                dl_cookies = dict(best_stream.cookies or sniff.cookies)
-
+            # Intentar primero descarga directa vía yt-dlp (rápida, ligera, sin consumo de RAM de navegador)
             try:
                 downloaded_path = await _run_download(dl_url, dl_headers, dl_cookies)
             except (JobCancelledError, asyncio.CancelledError):
@@ -2846,17 +2816,48 @@ class QueueManager:
             except Exception as direct_exc:
                 if job.cancel_event.is_set():
                     raise JobCancelledError("Descarga cancelada.") from direct_exc
-                if (
-                    not job.needs_web_sniff
-                    or "espacio" in str(direct_exc).lower()
-                    or not is_playwright_available()
-                ):
+
+                err_str = str(direct_exc)
+
+                # Detección de capítulos exclusivos VIP / Patreon en la web de origen
+                is_vip_blocked = False
+                if any(x in err_str.lower() for x in ("unsupported url", "no extractor", "403")):
+                    try:
+                        async with aiohttp.ClientSession(
+                            timeout=aiohttp.ClientTimeout(total=5.0),
+                            headers={"User-Agent": CHROME_UA},
+                        ) as _chk_sess:
+                            async with _chk_sess.get(job.source_url) as _chk_resp:
+                                if _chk_resp.status == 200:
+                                    _chk_html = await _chk_resp.text(errors="replace")
+                                    if "patreon-restricted" in _chk_html or "miembro vip" in _chk_html.lower():
+                                        is_vip_blocked = True
+                    except Exception:
+                        pass
+
+                if is_vip_blocked:
+                    raise RuntimeError(
+                        f"El capítulo `{job.filename[:48]}` es exclusivo para miembros VIP/Patreon en la web de origen."
+                    ) from direct_exc
+
+                if not job.needs_web_sniff or "espacio" in err_str.lower():
                     raise
 
+                if not is_playwright_available():
+                    with contextlib.suppress(Exception):
+                        from core.ffmpeg_bootstrap import ensure_playwright_chromium
+                        await asyncio.to_thread(ensure_playwright_chromium)
+
+                if not is_playwright_available():
+                    raise RuntimeError(
+                        f"La descarga directa de `{job.filename[:48]}` falló en yt-dlp ({err_str[:90]}), "
+                        "y el navegador headless (Playwright) no está disponible en este servidor."
+                    ) from direct_exc
+
                 logger.info(
-                    "Descarga directa yt-dlp falló para %s (%s); reintentando con Chromium...",
+                    "Descarga directa yt-dlp falló para %s (%s); interceptando stream con Chromium...",
                     job.filename[:48] or job.job_id,
-                    str(direct_exc)[:120],
+                    err_str[:120],
                 )
                 job.phase = "Capturando stream web"
                 await updater.update(

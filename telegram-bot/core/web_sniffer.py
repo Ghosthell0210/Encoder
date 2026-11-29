@@ -392,7 +392,8 @@ def extract_series_episode_meta(
 
 
 def is_playwright_available() -> bool:
-    return importlib.util.find_spec("playwright") is not None
+    from core.ffmpeg_bootstrap import has_playwright
+    return has_playwright()
 
 
 def _normalize_page_url(raw_url: str) -> str:
@@ -1135,12 +1136,23 @@ async def sniff_web_media(
     """Abre la página en Chromium headless, intercepta streams e identifica capítulos."""
     safe_url = await url_validator(url)
     if not is_playwright_available():
+        with contextlib.suppress(Exception):
+            from core.ffmpeg_bootstrap import ensure_playwright_chromium
+            ensure_playwright_chromium()
+
+    if not is_playwright_available():
         raise RuntimeError(
             "El navegador headless (Playwright) no está instalado en este servidor. "
-            "Ejecuta `pip install playwright && python3 -m playwright install chromium --with-deps`."
+            "Ejecuta `pip install playwright && python3 -m playwright install chromium`."
         )
 
     from playwright.async_api import async_playwright
+
+    pw_base = "/home/container" if os.path.exists("/home/container") else str(importlib.import_module("pathlib").Path(__file__).resolve().parent.parent)
+    tmp_dir = os.environ.get("TMPDIR") or f"{pw_base}/tmp"
+    cache_dir = f"{tmp_dir}/browser_cache"
+    with contextlib.suppress(OSError):
+        os.makedirs(cache_dir, exist_ok=True)
 
     async with _BROWSER_SEMAPHORE:
         captured_map: dict[str, CapturedStream] = {}
@@ -1158,6 +1170,7 @@ async def sniff_web_media(
                     "--disable-gpu",
                     "--mute-audio",
                     "--disable-blink-features=AutomationControlled",
+                    f"--disk-cache-dir={cache_dir}",
                 ],
             )
             try:
