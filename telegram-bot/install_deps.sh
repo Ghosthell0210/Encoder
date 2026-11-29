@@ -142,14 +142,17 @@ install_playwright_browser() {
   if ! python3 -c "import playwright" >/dev/null 2>&1; then
     return 0
   fi
-  log "Instalando navegador Chromium headless para captura web (Playwright)..."
+  log "Configurando directorio persistente para navegador Chromium (Playwright)..."
+  export PLAYWRIGHT_BROWSERS_PATH="${SCRIPT_DIR}/bin/ms-playwright"
+  mkdir -p "${PLAYWRIGHT_BROWSERS_PATH}"
+  
   if [ "$(id -u)" -eq 0 ] || [ -n "${SUDO}" ]; then
-    ${SUDO} python3 -m playwright install chromium --with-deps >/dev/null 2>&1 || \
-      python3 -m playwright install chromium || \
-      warn "No se pudo completar Chromium headless automáticamente; el resto del bot funcionará normal."
+    ${SUDO} PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH}" python3 -m playwright install chromium --with-deps || \
+      PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH}" python3 -m playwright install chromium || \
+      warn "Aviso: no se pudieron descargar los binarios de Chromium automáticamente."
   else
-    python3 -m playwright install chromium || \
-      warn "No se pudo instalar Chromium sin root (puede requerir librerías del sistema)."
+    PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH}" python3 -m playwright install chromium || \
+      warn "Aviso: no se pudieron instalar los binarios de Chromium sin root."
   fi
 }
 

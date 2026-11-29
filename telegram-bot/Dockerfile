@@ -19,7 +19,8 @@ WORKDIR /app
 
 COPY requirements.txt .
 RUN pip install --upgrade pip && pip install -r requirements.txt \
-    && (PLAYWRIGHT_BROWSERS_PATH=/app/ms-playwright python -m playwright install chromium --with-deps || PLAYWRIGHT_BROWSERS_PATH=/app/ms-playwright python -m playwright install chromium || true)
+    && mkdir -p /app/bin/ms-playwright \
+    && (PLAYWRIGHT_BROWSERS_PATH=/app/bin/ms-playwright python -m playwright install chromium || true)
 
 COPY . .
 
