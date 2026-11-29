@@ -9,4 +9,8 @@ fi
 
 # Nota: bot.py descarga automáticamente ffmpeg y ffprobe estáticos en ./bin
 # si el contenedor no los tiene preinstalados (sin requerir root).
-exec python3 bot.py
+if [ "${SUPERVISOR_DISABLE:-0}" = "1" ]; then
+  exec python3 bot.py
+fi
+
+exec python3 supervisor.py

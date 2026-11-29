@@ -159,5 +159,7 @@ async def pull_from_github(repo_root: Path) -> tuple[bool, str, bool]:
 
 
 def restart_process() -> None:
-    """Reinicia el proceso actual de Python conservando argumentos."""
+    """Reinicia el proceso actual (bajo supervisor con código 42 o vía os.execv directo)."""
+    if os.getenv("HYDROCOMPRESS_SUPERVISED", "").strip() == "1":
+        raise SystemExit(42)
     os.execv(sys.executable, [sys.executable, *sys.argv])

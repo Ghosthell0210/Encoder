@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import shutil
 import signal
 import sys
@@ -27,8 +28,11 @@ from core.database import Database
 from core.ffmpeg_bootstrap import ensure_7zz, ensure_curl_cffi, ensure_ffmpeg, ensure_ytdlp, has_libtorrent
 from core.ffmpeg_engine import is_encoder_available
 from core.job_log_capture import install_job_log_handler
+from core.live_monitor import LiveChannelMonitor
 from core.logger_setup import setup_logging
+from core.module_auditor import ModuleAuditor
 from core.queue_manager import QueueManager
+from core.self_healer import RESTART_EXIT_CODE, SelfHealingSupervisor
 from core.uploader import DirectLinkStore
 from core.user_session import UserSessionManager
 from handlers.admin_handlers import register_admin_handlers
@@ -48,6 +52,7 @@ USER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("ls", "Explorar archivos del servidor y descomprimir"),
     BotCommand("extract", "Descomprimir archivo o enlace .zip/.rar/.7z en /ls"),
     BotCommand("auto", "Activar o desactivar Modo Lotes automático"),
+    BotCommand("canales", "Seguir canales en vivo y gestionar anti-duplicados"),
     BotCommand("mediainfo", "Ficha técnica MediaInfo (responde a un video)"),
     BotCommand("ss", "Cuadrícula 3×3 de capturas (responde a un video)"),
     BotCommand("queue", "Ver cola de compresión y trabajos activos"),
@@ -66,6 +71,7 @@ OWNER_BOT_COMMANDS: list[BotCommand] = [
     BotCommand("usage", "Consumo real de RAM, CPU y disco por video"),
     BotCommand("logs", "Ver últimos errores o descargar bot.log"),
     BotCommand("update", "Actualizar el bot desde GitHub y reiniciar"),
+    BotCommand("audit", "Auditar salud de todos los módulos y plugins"),
     BotCommand("users", "Ver usuarios autorizados (lista blanca)"),
     BotCommand("adduser", "Autorizar usuario por ID"),
     BotCommand("deluser", "Quitar usuario de la lista blanca"),
@@ -181,14 +187,61 @@ async def main() -> None:
         direct_store=direct_store,
         user_session=user_session,
     )
+    live_monitor = LiveChannelMonitor(
+        client=app,
+        config=config,
+        db=db,
+        queue_mgr=queue_mgr,
+    )
+    self_healer = SelfHealingSupervisor(
+        client=app,
+        config=config,
+        db=db,
+        queue_mgr=queue_mgr,
+        direct_store=direct_store,
+        user_session=user_session,
+        live_monitor=live_monitor,
+    )
+    module_auditor = ModuleAuditor(
+        client=app,
+        config=config,
+        db=db,
+        queue_mgr=queue_mgr,
+        direct_store=direct_store,
+        user_session=user_session,
+        live_monitor=live_monitor,
+        self_healer=self_healer,
+    )
+    self_healer.install_loop_exception_handler(_MAIN_LOOP)
 
-    register_admin_handlers(app, config, db, queue_mgr, user_session)
-    register_user_handlers(app, config, db, queue_mgr, user_session)
+    restart_state = {"requested": False}
+
+    async def _request_clean_restart() -> None:
+        restart_state["requested"] = True
+        if sys.platform != "win32":
+            os.kill(os.getpid(), signal.SIGTERM)
+        else:
+            raise SystemExit(RESTART_EXIT_CODE)
+
+    register_admin_handlers(
+        app,
+        config,
+        db,
+        queue_mgr,
+        user_session,
+        module_auditor=module_auditor,
+        self_healer=self_healer,
+        on_restart_requested=_request_clean_restart,
+    )
+    register_user_handlers(app, config, db, queue_mgr, user_session, live_monitor=live_monitor)
 
     await direct_store.start()
     await app.start()
     await _sync_bot_commands(app, config.owner_id)
     await queue_mgr.start()
+    await live_monitor.start()
+    await self_healer.start()
+    startup_audit_task = asyncio.create_task(self_healer.handle_startup_notices(module_auditor))
 
     me = await app.get_me()
     cpu_tag = " auto" if config.cpu_auto_detected else ""
@@ -216,7 +269,10 @@ async def main() -> None:
         await idle()
     finally:
         logger.info("Deteniendo bot y limpiando recursos...")
+        startup_audit_task.cancel()
         console_task.cancel()
+        await self_healer.stop()
+        await live_monitor.stop()
         await queue_mgr.stop()
         await user_session.stop()
         await app.stop()
@@ -224,11 +280,19 @@ async def main() -> None:
         await db.close()
         logger.info("Apagado limpio completado.")
 
+    if restart_state["requested"]:
+        if os.getenv("HYDROCOMPRESS_SUPERVISED", "").strip() == "1":
+            raise SystemExit(RESTART_EXIT_CODE)
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
 
 if __name__ == "__main__":
-    if sys.platform != "win32":
-        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
         _MAIN_LOOP.run_until_complete(main())
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt:
         pass
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+        if code != 0:
+            raise SystemExit(code)
+

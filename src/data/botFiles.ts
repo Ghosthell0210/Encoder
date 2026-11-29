@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 
 import botPy from '../../telegram-bot/bot.py?raw';
+import supervisorPy from '../../telegram-bot/supervisor.py?raw';
 import configPy from '../../telegram-bot/config.py?raw';
 import loginAccountPy from '../../telegram-bot/login_account.py?raw';
 import requirementsTxt from '../../telegram-bot/requirements.txt?raw';
@@ -18,9 +19,11 @@ import fastTransferPy from '../../telegram-bot/core/fast_transfer.py?raw';
 import ffmpegBootstrapPy from '../../telegram-bot/core/ffmpeg_bootstrap.py?raw';
 import gitUpdaterPy from '../../telegram-bot/core/git_updater.py?raw';
 import jobLogCapturePy from '../../telegram-bot/core/job_log_capture.py?raw';
+import liveMonitorPy from '../../telegram-bot/core/live_monitor.py?raw';
 import loggerSetupPy from '../../telegram-bot/core/logger_setup.py?raw';
 import mediaProbePy from '../../telegram-bot/core/media_probe.py?raw';
 import mediaToolsPy from '../../telegram-bot/core/media_tools.py?raw';
+import moduleAuditorPy from '../../telegram-bot/core/module_auditor.py?raw';
 import ffmpegEnginePy from '../../telegram-bot/core/ffmpeg_engine.py?raw';
 import hostExtractorsPy from '../../telegram-bot/core/host_extractors.py?raw';
 import torrentDownloaderPy from '../../telegram-bot/core/torrent_downloader.py?raw';
@@ -29,6 +32,8 @@ import userSessionPy from '../../telegram-bot/core/user_session.py?raw';
 import uiHelpersPy from '../../telegram-bot/core/ui_helpers.py?raw';
 import queueManagerPy from '../../telegram-bot/core/queue_manager.py?raw';
 import resourceMonitorPy from '../../telegram-bot/core/resource_monitor.py?raw';
+import selfHealerPy from '../../telegram-bot/core/self_healer.py?raw';
+import webSnifferPy from '../../telegram-bot/core/web_sniffer.py?raw';
 
 import handlersInitPy from '../../telegram-bot/handlers/__init__.py?raw';
 import userHandlersPy from '../../telegram-bot/handlers/user_handlers.py?raw';
@@ -99,6 +104,12 @@ export const BOT_FILES: BotFileItem[] = [
     botPy,
   ),
   makeFile(
+    'supervisor.py',
+    'Raíz',
+    'Watchdog externo de Auto-Reparación que reinicia bot.py automáticamente tras caídas',
+    supervisorPy,
+  ),
+  makeFile(
     'config.py',
     'Raíz',
     'Variables de entorno, asistente interactivo y auto-detección cgroup de CPU/RAM (500% CPU / 4 GiB RAM / 30 GiB Disco)',
@@ -113,7 +124,7 @@ export const BOT_FILES: BotFileItem[] = [
   makeFile(
     'requirements.txt',
     'Raíz',
-    'Dependencias Python (hydrogram, tgcrypto, aiohttp, aiosqlite, psutil, yt-dlp)',
+    'Dependencias Python (hydrogram, tgcrypto, aiohttp, aiosqlite, psutil, yt-dlp, playwright)',
     requirementsTxt,
   ),
   makeFile(
@@ -233,8 +244,32 @@ export const BOT_FILES: BotFileItem[] = [
   makeFile(
     'core/uploader.py',
     'core/',
-    'Descarga universal (hosts nativos, yt-dlp TLS, torrents/magnets y HTTP streaming) y subida >2 GB',
+    'Descarga universal (hosts nativos, yt-dlp TLS, DVR directos, torrents/magnets) y subida >2 GB',
     uploaderPy,
+  ),
+  makeFile(
+    'core/web_sniffer.py',
+    'core/',
+    'Sniffer Playwright Chromium para streams m3u8/mpd/mp4 y detector automático de capítulos (Cap 2, 3, 4...)',
+    webSnifferPy,
+  ),
+  makeFile(
+    'core/live_monitor.py',
+    'core/',
+    'Monitor periódico (/canales) para detectar emisiones en vivo y grabar automáticamente con DVR',
+    liveMonitorPy,
+  ),
+  makeFile(
+    'core/module_auditor.py',
+    'core/',
+    'Auditor de módulos (/audit, arranque y post-/update) para verificar todos los plugins',
+    moduleAuditorPy,
+  ),
+  makeFile(
+    'core/self_healer.py',
+    'core/',
+    'Supervisor interno de Auto-Reparación para tareas caídas y avisos de recuperación al dueño',
+    selfHealerPy,
   ),
   makeFile(
     'core/media_probe.py',
@@ -312,6 +347,7 @@ export function buildEnvFileContent(form: EnvFormState): string {
     `DIRECT_LINK_PORT=${port}`,
     `DIRECT_LINK_TTL_HOURS=${ttl}`,
     'PROGRESS_INTERVAL_SEC=3.5',
+    'LIVE_MONITOR_INTERVAL_SEC=180',
     '',
   ].join('\n');
 }

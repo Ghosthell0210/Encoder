@@ -27,9 +27,10 @@ from core.archive_tools import (
     list_workspace_dir,
     resolve_workspace_path,
 )
-from core.database import Database
+from core.database import Database, WatchedChannelRecord, make_canonical_item_key
 from core.ffmpeg_engine import CompressionOptions, parse_timestamp
 from core.host_extractors import HostExtractionError, ResolvedHostDownload, identify_file_host
+from core.live_monitor import LiveChannelMonitor
 from core.media_probe import MediaInfo, probe_media
 from core.media_tools import RAW_STREAM_PART_BYTES
 from core.queue_manager import ActionKind, ActiveSessionInfo, CompressionJob, QueueManager
@@ -39,8 +40,13 @@ from core.ui_helpers import (
     build_advanced_keyboard,
     build_archive_action_keyboard,
     build_back_home_keyboard,
+    build_channel_detail_keyboard,
+    build_channels_list_keyboard,
+    build_dedup_prompt_keyboard,
     build_extras_keyboard,
     build_job_cancel_keyboard,
+    build_live_recording_keyboard,
+    build_live_url_keyboard,
     build_ls_item_keyboard,
     build_ls_keyboard,
     build_main_config_keyboard,
@@ -52,12 +58,27 @@ from core.ui_helpers import (
     build_tracks_keyboard,
     build_url_audio_lang_keyboard,
     build_url_quality_keyboard,
+    build_web_capture_keyboard,
     format_draft_summary,
     human_bytes,
     human_duration,
 )
-from core.uploader import UrlProbeInfo, is_non_video_filename, probe_url_info
+from core.uploader import (
+    UrlFormatOption,
+    UrlProbeInfo,
+    _validate_external_url,
+    is_non_video_filename,
+    probe_channel_live_status,
+    probe_url_info,
+)
 from core.user_session import UserSessionManager
+from core.web_sniffer import (
+    DetectedChapter,
+    WebSniffResult,
+    is_playwright_available,
+    parse_episode_range,
+    sniff_web_media,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +120,57 @@ class DraftSession:
     over_2gb_mode: Literal["auto", "link", "split"] = "auto"
     url_menu_return_to: str = "main"
     media: MediaInfo | None = None
+    dedup_key: str = ""
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass(slots=True)
+class LiveDraft:
+    token: str
+    user_id: int
+    user_label: str
+    chat_id: int
+    url: str
+    title: str
+    filename: str
+    url_info: UrlProbeInfo
+    selected_height: int | None
+    post_action: Literal["raw", "compress"]
+    options: CompressionOptions
+    message: Message
+    dedup_key: str = ""
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass(slots=True)
+class WebCaptureDraft:
+    token: str
+    user_id: int
+    user_label: str
+    chat_id: int
+    page_url: str
+    title: str
+    filename: str
+    url_info: UrlProbeInfo
+    sniff_result: WebSniffResult
+    selected_height: int | None
+    mode_compress: bool
+    options: CompressionOptions
+    message: Message
+    dedup_key: str = ""
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass(slots=True)
+class DedupDraft:
+    token: str
+    user_id: int
+    user_label: str
+    chat_id: int
+    url: str
+    force_leech: bool
+    dedup_key: str
+    prompt_message: Message
     created_at: float = field(default_factory=time.time)
 
 
@@ -218,10 +290,14 @@ def register_user_handlers(
     db: Database,
     queue_mgr: QueueManager,
     user_session: UserSessionManager,
+    live_monitor: LiveChannelMonitor | None = None,
 ) -> None:
     sessions: dict[str, DraftSession] = {}
     archive_drafts: dict[str, ArchiveDraft] = {}
     ls_views: dict[str, LsViewState] = {}
+    live_drafts: dict[str, LiveDraft] = {}
+    web_drafts: dict[str, WebCaptureDraft] = {}
+    dedup_drafts: dict[str, DedupDraft] = {}
     # user_id -> (session_or_token, mode)
     awaiting_input: dict[int, tuple[str, str]] = {}
 
@@ -235,6 +311,12 @@ def register_user_handlers(
             archive_drafts.pop(tok, None)
         for tok in [k for k, v in ls_views.items() if now - v.created_at > 7200]:
             ls_views.pop(tok, None)
+        for tok in [k for k, v in live_drafts.items() if now - v.created_at > 3600]:
+            live_drafts.pop(tok, None)
+        for tok in [k for k, v in web_drafts.items() if now - v.created_at > 3600]:
+            web_drafts.pop(tok, None)
+        for tok in [k for k, v in dedup_drafts.items() if now - v.created_at > 1800]:
+            dedup_drafts.pop(tok, None)
 
     def _export_open_sessions() -> list[ActiveSessionInfo]:
         _cleanup_old_sessions()
@@ -313,6 +395,7 @@ def register_user_handlers(
             "🎬 **Compresión, Leech y Herramientas**",
             "├ `/start` — Menú principal interactivo",
             "├ `/leech [url|magnet]` — Bajar sin comprimir (o activar **Modo Leech**)",
+            "├ `/canales [url]` — Seguir canales en vivo (grabación DVR automática + anti-duplicados)",
             "├ `/ls [carpeta]` — Explorar archivos del servidor, **descomprimir** (`.rar`/`.zip`/`.7z`/`.tar`), comprimir o enviar",
             "├ `/extract [url] [clave]` — Descargar y descomprimir directo en `/ls` (o responde a un `.rar`/`.zip`)",
             "├ `/auto` — Activar/desactivar **Modo Lotes** automático",
@@ -323,7 +406,8 @@ def register_user_handlers(
             "",
             "🌐 **Fuentes soportadas en enlaces**",
             "├ **Servidores:** MediaFire, Pixeldrain, GoFile, Buzzheavier, Google Drive, Dropbox, Krakenfiles, 1Fichier, Qiwi, Bunkr",
-            "├ **Redes/Video (`yt-dlp`):** YouTube, Twitch, TikTok, Instagram, X, Facebook, Vimeo, etc.",
+            "├ **Redes y Directos DVR:** YouTube, Twitch, Kick, TikTok, Instagram, X, Facebook, Vimeo (con retroceso `--live-from-start`)",
+            "├ **Streaming Web (Chromium):** Captura `.m3u8`/`.mp4` ocultos en reproductores JS y detecta capítulos (`Cap 2, 3, 4...`)",
             "└ **P2P y Directos:** `magnet:?`, archivos/URLs `.torrent`, enlaces HTTP directos (`.mp4`, `.rar`, `.zip`, `.pdf`)",
             "",
             "🎨 **Personalización**",
@@ -409,6 +493,7 @@ def register_user_handlers(
         source_message: Message | None = None,
         source_url: str | None = None,
         download_max_height: int | None = None,
+        dedup_key: str = "",
     ) -> None:
         job_id = secrets.token_hex(4)
         status_msg = await message.reply_text(
@@ -427,6 +512,7 @@ def register_user_handlers(
             source_url=source_url,
             download_max_height=download_max_height,
             expected_size=file_size or (500 * 1024 * 1024),
+            dedup_key=dedup_key,
         )
         pos = await queue_mgr.enqueue(job)
         with contextlib.suppress(Exception):
@@ -485,6 +571,7 @@ def register_user_handlers(
         over_2gb_mode: Literal["auto", "link", "split"] = "auto",
         resolved_host: ResolvedHostDownload | None = None,
         is_torrent: bool = False,
+        dedup_key: str = "",
     ) -> None:
         job_id = secrets.token_hex(4)
         status_msg = status_message or await message.reply_text(
@@ -512,6 +599,7 @@ def register_user_handlers(
             over_2gb_mode=over_2gb_mode,
             resolved_host=resolved_host,
             is_torrent=is_torrent,
+            dedup_key=dedup_key,
         )
         pos = await queue_mgr.enqueue(job)
         res_note = f" (`{download_max_height}p`)" if download_max_height else ""
@@ -577,12 +665,131 @@ def register_user_handlers(
                 reply_markup=build_job_cancel_keyboard(job_id),
             )
 
+    def _build_live_draft_text(draft: LiveDraft) -> str:
+        res_lbl = f"{draft.selected_height}p" if draft.selected_height else "Mejor automática"
+        act_lbl = "🎬 Comprimir al acabar" if draft.post_action == "compress" else "📤 Subir tal cual"
+        dvr_note = (
+            "Sí (`--live-from-start` + unión en vivo)"
+            if draft.url_info.dvr_supported
+            else "Intentar DVR + tiempo real"
+        )
+        return (
+            f"🔴 **Directo en Vivo Detectado**\n"
+            f"`{DIVIDER}`\n"
+            f"├ **Título:** `{draft.title[:62]}`\n"
+            f"├ **DVR desde inicio:** `{dvr_note}`\n"
+            f"├ **Calidad:** `{res_lbl}`\n"
+            f"└ **Al terminar:** `{act_lbl}`\n\n"
+            "Elige calidad y qué hacer cuando termine la transmisión *(o pulsa 📡 para seguir el canal automáticamente)*:"
+        )
+
+    def _build_web_capture_text(draft: WebCaptureDraft) -> str:
+        st0 = draft.sniff_result.streams[0]
+        kind_lbl = {"hls": "HLS (.m3u8)", "dash": "DASH (.mpd)", "direct": "Video Directo"}.get(
+            st0.kind, st0.kind.upper()
+        )
+        res_lbl = f"{draft.selected_height}p" if draft.selected_height else "Mejor automática"
+        mode_lbl = "🎬 Comprimir" if draft.mode_compress else "⬇️ Solo Descargar"
+        lines = [
+            "🌐 **Video Web Capturado (Chromium)**",
+            f"`{DIVIDER}`",
+            f"├ **Título:** `{draft.title[:62]}`",
+            f"├ **Stream:** `{kind_lbl}` (`{len(draft.sniff_result.streams)}` detectados)",
+            f"├ **Calidad:** `{res_lbl}` · **Modo:** `{mode_lbl}`",
+        ]
+        chaps = draft.sniff_result.chapters
+        if len(chaps) > 1:
+            lines.append(f"└ **Capítulos detectados:** `{len(chaps)}`")
+            lines.append("")
+            lines.append("📚 **Lista de Capítulos**")
+            for idx, ch in enumerate(chaps[:10], start=1):
+                mark = " 👈" if ch.is_current else ""
+                num_tag = f"Cap {ch.number}" if ch.number is not None else f"#{idx}"
+                lines.append(f"├ `{num_tag}` · `{ch.title[:40]}`{mark}")
+            if len(chaps) > 10:
+                lines.append(f"└ *...y {len(chaps) - 10} capítulos más (usa Rango ej. `2-6` o `Todos`)*")
+        else:
+            lines.append("└ **Capítulos:** `Video único`")
+        return "\n".join(lines)
+
+    async def _enqueue_web_chapters(
+        draft: WebCaptureDraft,
+        chapters: list[DetectedChapter],
+        reply_target: Message,
+    ) -> tuple[int, int]:
+        queued = 0
+        skipped_dup = 0
+        st0 = draft.sniff_result.streams[0]
+        action_kind: ActionKind = "compress" if draft.mode_compress else "download_only"
+        for ch in chapters:
+            chap_key = make_canonical_item_key(ch.url)
+            if (await db.is_item_processed(chap_key)) is not None or queue_mgr.has_active_dedup_key(chap_key):
+                skipped_dup += 1
+                continue
+
+            use_cached_sniff = ch.is_current or (
+                make_canonical_item_key(ch.url) == make_canonical_item_key(draft.page_url)
+            )
+            dl_url = ch.url
+            dl_headers: dict[str, str] = {}
+            dl_cookies: dict[str, str] = {}
+            needs_sniff = not use_cached_sniff
+
+            if use_cached_sniff:
+                if st0.kind == "direct" and draft.selected_height and draft.selected_height in draft.url_info.variant_urls:
+                    dl_url = draft.url_info.variant_urls[draft.selected_height]
+                else:
+                    dl_url = st0.stream_url
+                dl_headers = dict(draft.url_info.custom_headers)
+                dl_cookies = dict(draft.url_info.custom_cookies)
+
+            ep_label = f"Cap_{ch.number:02d}" if ch.number is not None else "Capitulo"
+            clean_title = "".join(
+                c if c.isalnum() or c in " -_.()[]" else "_" for c in (ch.title or draft.title)
+            ).strip(" .")
+            if ep_label.lower().replace("_", " ") not in clean_title.lower():
+                fname = f"{clean_title[:56]}_{ep_label}.mp4" if clean_title else f"{ep_label}.mp4"
+            else:
+                fname = f"{clean_title[:70]}.mp4" if clean_title else f"{ep_label}.mp4"
+
+            job_id = secrets.token_hex(4)
+            st_msg = await reply_target.reply_text(
+                f"📚 **Capítulo En Cola · `{job_id}`**\n"
+                f"`{DIVIDER}`\n"
+                f"├ **Capítulo:** `{ch.title[:56]}`\n"
+                f"└ **Modo:** `{'Comprimir' if draft.mode_compress else 'Solo Descargar'}` · "
+                f"`{f'{draft.selected_height}p' if draft.selected_height else 'Mejor auto'}`",
+                reply_markup=build_job_cancel_keyboard(job_id),
+            )
+            job = CompressionJob(
+                job_id=job_id,
+                user_id=draft.user_id,
+                user_label=draft.user_label,
+                chat_id=draft.chat_id,
+                status_message=st_msg,
+                filename=fname,
+                options=draft.options.clone(),
+                source_url=dl_url,
+                download_max_height=draft.selected_height,
+                expected_size=st0.size_bytes or (450 * 1024 * 1024),
+                action_kind=action_kind,
+                expect_video=True,
+                custom_headers=dl_headers,
+                custom_cookies=dl_cookies,
+                needs_web_sniff=needs_sniff,
+                dedup_key=chap_key,
+            )
+            await queue_mgr.enqueue(job)
+            queued += 1
+        return queued, skipped_dup
+
     async def _handle_url_request(
         message: Message,
         user_id: int,
         user_label: str,
         url_text: str,
         force_leech: bool = False,
+        bypass_dedup: bool = False,
     ) -> None:
         _cleanup_old_sessions()
         opts, auto_mode = await _load_user_options(user_id)
@@ -610,6 +817,32 @@ def register_user_handlers(
                 await message.reply_text("❌ Enlace inválido. Envía una URL `http://`, `https://` o `magnet:?`.")
             return
 
+        early_dedup_key = make_canonical_item_key(url_text)
+        if not bypass_dedup:
+            prev_rec = await db.is_item_processed(early_dedup_key)
+            if prev_rec is not None:
+                tok = secrets.token_hex(5)
+                prompt = await message.reply_text(
+                    f"♻️ **Enlace Ya Procesado (Anti-Duplicados)**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Archivo previo:** `{prev_rec.title[:56] or 'Video / Archivo'}`\n"
+                    f"├ **Acción previa:** `{prev_rec.action_kind or 'completado'}`\n"
+                    f"└ ¿Quieres procesarlo otra vez de todas formas?",
+                    reply_markup=build_dedup_prompt_keyboard(tok),
+                    quote=True,
+                )
+                dedup_drafts[tok] = DedupDraft(
+                    token=tok,
+                    user_id=user_id,
+                    user_label=user_label,
+                    chat_id=message.chat.id,
+                    url=url_text,
+                    force_leech=force_leech,
+                    dedup_key=early_dedup_key,
+                    prompt_message=prompt,
+                )
+                return
+
         raw_name = Path(parsed.path).name or "video_enlace.mp4"
         maybe_non_video = is_non_video_filename(raw_name) or (identify_file_host(url_text) is not None)
 
@@ -623,6 +856,7 @@ def register_user_handlers(
                 opts=opts,
                 source_url=url_text,
                 download_max_height=opts.max_height,
+                dedup_key=early_dedup_key,
             )
             return
 
@@ -661,6 +895,157 @@ def register_user_handlers(
             logger.exception("Fallo inesperado analizando URL %s", url_text)
             probe_err = str(exc) or exc.__class__.__name__
             url_info = None
+
+        dedup_key = make_canonical_item_key(
+            url_text,
+            media_id=url_info.media_id if url_info else None,
+            extractor=url_info.extractor_key if url_info else None,
+        )
+        if not bypass_dedup and dedup_key != early_dedup_key and not (url_info and url_info.is_live):
+            prev_rec2 = await db.is_item_processed(dedup_key)
+            if prev_rec2 is not None:
+                tok = secrets.token_hex(5)
+                dedup_drafts[tok] = DedupDraft(
+                    token=tok,
+                    user_id=user_id,
+                    user_label=user_label,
+                    chat_id=message.chat.id,
+                    url=url_text,
+                    force_leech=force_leech,
+                    dedup_key=dedup_key,
+                    prompt_message=probe_msg,
+                )
+                with contextlib.suppress(Exception):
+                    await probe_msg.edit_text(
+                        f"♻️ **Video Ya Procesado (Anti-Duplicados)**\n"
+                        f"`{DIVIDER}`\n"
+                        f"├ **Título previo:** `{prev_rec2.title[:56] or (url_info.title if url_info else raw_name)}`\n"
+                        f"└ ¿Quieres descargarlo/comprimirlo nuevamente?",
+                        reply_markup=build_dedup_prompt_keyboard(tok),
+                    )
+                return
+
+        # Directo en vivo detectado -> menú DVR dedicado (Tal cual vs Comprimir al acabar)
+        if url_info is not None and url_info.is_live:
+            tok = secrets.token_hex(5)
+            sel_h: int | None = None
+            if opts.max_height and url_info.formats:
+                for fmt in url_info.formats:
+                    if fmt.height <= opts.max_height:
+                        sel_h = fmt.height
+                        break
+            if sel_h is None and url_info.formats:
+                sel_h = url_info.formats[0].height
+            live_d = LiveDraft(
+                token=tok,
+                user_id=user_id,
+                user_label=user_label,
+                chat_id=message.chat.id,
+                url=url_text,
+                title=url_info.title or "Directo en vivo",
+                filename=url_info.filename or "directo.mp4",
+                url_info=url_info,
+                selected_height=sel_h,
+                post_action="raw" if is_leech else "compress",
+                options=opts,
+                message=probe_msg,
+                dedup_key=dedup_key,
+            )
+            live_drafts[tok] = live_d
+            with contextlib.suppress(Exception):
+                await probe_msg.edit_text(
+                    _build_live_draft_text(live_d),
+                    reply_markup=build_live_url_keyboard(
+                        tok, url_info.formats, live_d.selected_height, live_d.post_action
+                    ),
+                )
+            return
+
+        # Fallback a navegador headless Chromium (Playwright) para páginas de streaming JS / capítulos
+        should_sniff = (
+            (url_info is None and not maybe_non_video)
+            or (url_info is not None and not url_info.is_direct and not url_info.formats)
+        )
+        if should_sniff and is_playwright_available():
+            with contextlib.suppress(Exception):
+                await probe_msg.edit_text(
+                    "🌐 **Abriendo página en Chromium headless...**\n"
+                    "Detectando streams (`.m3u8`/`.mp4`), calidades y capítulos disponibles..."
+                )
+            sniff_res: WebSniffResult | None = None
+            try:
+                sniff_res = await sniff_web_media(url_text, _validate_external_url)
+            except Exception as exc:
+                logger.warning("Playwright web sniffer falló para %s: %s", url_text[:80], exc)
+                if not probe_err:
+                    probe_err = str(exc)
+
+            if sniff_res and sniff_res.streams:
+                best_st = sniff_res.streams[0]
+                fmt_opts = [
+                    UrlFormatOption(
+                        height=v.height,
+                        width=v.width,
+                        label=f"{v.height}p",
+                        fps=v.fps,
+                        est_bytes=None,
+                        is_approx=True,
+                    )
+                    for v in best_st.variants
+                ]
+                var_map = {v.height: v.url for v in best_st.variants}
+                clean_stem = "".join(
+                    c if c.isalnum() or c in " -_.()[]" else "_" for c in (sniff_res.title or raw_name)
+                ).strip(" .")[:80] or "video_web"
+                web_info = UrlProbeInfo(
+                    url=best_st.stream_url,
+                    title=sniff_res.title,
+                    filename=f"{clean_stem}.mp4",
+                    duration=None,
+                    is_direct=(best_st.kind == "direct"),
+                    direct_bytes=best_st.size_bytes,
+                    formats=fmt_opts,
+                    custom_headers=dict(best_st.headers or sniff_res.page_headers),
+                    custom_cookies=dict(best_st.cookies or sniff_res.cookies),
+                    variant_urls=var_map,
+                    sniffer_used=True,
+                )
+                sel_h: int | None = fmt_opts[0].height if fmt_opts else None
+                if opts.max_height and fmt_opts:
+                    for f in fmt_opts:
+                        if f.height <= opts.max_height:
+                            sel_h = f.height
+                            break
+                tok = secrets.token_hex(5)
+                web_d = WebCaptureDraft(
+                    token=tok,
+                    user_id=user_id,
+                    user_label=user_label,
+                    chat_id=message.chat.id,
+                    page_url=sniff_res.page_url,
+                    title=sniff_res.title,
+                    filename=web_info.filename,
+                    url_info=web_info,
+                    sniff_result=sniff_res,
+                    selected_height=sel_h,
+                    mode_compress=not is_leech,
+                    options=opts,
+                    message=probe_msg,
+                    dedup_key=make_canonical_item_key(sniff_res.page_url),
+                )
+                web_drafts[tok] = web_d
+                with contextlib.suppress(Exception):
+                    await probe_msg.edit_text(
+                        _build_web_capture_text(web_d),
+                        reply_markup=build_web_capture_keyboard(
+                            tok=tok,
+                            url_info=web_info,
+                            selected_height=web_d.selected_height,
+                            mode_compress=web_d.mode_compress,
+                            chapters_count=len(sniff_res.chapters),
+                        ),
+                    )
+                return
 
         sel_height: int | None = None
         file_size: int | None = None
@@ -702,6 +1087,7 @@ def register_user_handlers(
                 status_message=probe_msg,
                 resolved_host=url_info.resolved_host,
                 is_torrent=True,
+                dedup_key=dedup_key,
             )
             return
 
@@ -721,6 +1107,7 @@ def register_user_handlers(
                 opts=opts,
                 source_url=url_text,
                 download_max_height=sel_height or opts.max_height,
+                dedup_key=dedup_key,
             )
             with contextlib.suppress(Exception):
                 await probe_msg.delete()
@@ -799,6 +1186,7 @@ def register_user_handlers(
                     source_is_direct=bool(url_info and url_info.is_direct),
                     over_2gb_mode=initial_over_2gb,
                     resolved_host=url_info.resolved_host if url_info else None,
+                    dedup_key=dedup_key,
                 )
                 return
 
@@ -860,6 +1248,7 @@ def register_user_handlers(
             download_max_height=sel_height,
             over_2gb_mode=initial_over_2gb,
             url_menu_return_to="dl_menu" if is_leech else "main",
+            dedup_key=dedup_key,
         )
 
     # ── Comandos informativos, perfil y accesos rápidos (/mediainfo, /ss) ────
@@ -1116,8 +1505,76 @@ def register_user_handlers(
 
     # ── Callbacks del Menú Principal (/start) ─────────────────────────────────
 
+    async def _render_channels_text(user_id: int) -> tuple[str, list[WatchedChannelRecord]]:
+        channels = await db.list_watched_channels(user_id=user_id)
+        interval_min = max(1, round(config.live_monitor_interval_sec / 60))
+        lines = [
+            "📡 **Canales Seguidos (Grabación Automática)**",
+            f"`{DIVIDER}`",
+            f"├ **Intervalo de sondeo:** `cada ~{interval_min} min` (`{config.live_monitor_interval_sec}s`)",
+            f"├ **Canales configurados:** `{len(channels)}`",
+            "└ **Anti-duplicados:** `SQLite activo`",
+            "",
+        ]
+        if not channels:
+            lines.append("📭 *No sigues ningún canal todavía.*")
+            lines.append("Pulsa `➕ Añadir Canal` o usa `/canales https://youtube.com/@canal`.")
+        else:
+            lines.append("Toca un canal para elegir **Tal cual vs Comprimir al acabar**, calidad o comprobar ahora:")
+        return "\n".join(lines), channels
+
+    def _render_channel_detail_text(ch: WatchedChannelRecord) -> str:
+        status_lbl = "🟢 Activo" if ch.enabled else "⏸ Pausado"
+        mode_lbl = "🎬 Grabar y Comprimir al acabar" if ch.post_action == "compress" else "📤 Grabar y Subir tal cual"
+        res_lbl = f"{ch.max_height}p" if ch.max_height else "Máxima automática"
+        return (
+            f"📡 **Canal Seguido**\n"
+            f"`{DIVIDER}`\n"
+            f"├ **Nombre:** `{(ch.channel_name or 'Pendiente de detectar')[:56]}`\n"
+            f"├ **URL:** `{ch.channel_url[:64]}`\n"
+            f"├ **Estado:** `{status_lbl}`\n"
+            f"├ **Al detectar directo:** `{mode_lbl}`\n"
+            f"├ **Calidad:** `{res_lbl}`\n"
+            f"└ **Último directo ID:** `{ch.last_live_id or 'Ninguno aún'}`"
+        )
+
+    @app.on_message(filters.private & filters.command("canales"))
+    async def cmd_canales(_client: Client, message: Message) -> None:
+        if not await _check_access(message):
+            return
+        user_id = message.from_user.id
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) >= 2 and parts[1].strip():
+            raw_url = parts[1].strip()
+            try:
+                safe_url = await _validate_external_url(raw_url)
+            except Exception as exc:
+                await message.reply_text(f"❌ {exc}")
+                return
+            ch = await db.add_watched_channel(
+                user_id=user_id,
+                chat_id=message.chat.id,
+                channel_url=safe_url,
+                channel_name=urlparse(safe_url).path.strip("/")[:48] or urlparse(safe_url).netloc,
+                post_action="raw",
+                max_height=None,
+            )
+            await message.reply_text(
+                _render_channel_detail_text(ch),
+                reply_markup=build_channel_detail_keyboard(ch),
+                disable_web_page_preview=True,
+            )
+            return
+
+        txt, chs = await _render_channels_text(user_id)
+        await message.reply_text(
+            txt,
+            reply_markup=build_channels_list_keyboard(chs),
+            disable_web_page_preview=True,
+        )
+
     @app.on_callback_query(
-        filters.regex(r"^home:(main|queue|stats|help|toggle_auto|toggle_leech)$")
+        filters.regex(r"^home:(main|queue|stats|help|canales|toggle_auto|toggle_leech)$")
     )
     async def cb_home(_client: Client, query: CallbackQuery) -> None:
         user_id = query.from_user.id
@@ -1189,6 +1646,17 @@ def register_user_handlers(
                 await query.message.edit_text(
                     await _render_stats_text(),
                     reply_markup=build_back_home_keyboard(),
+                )
+            return
+
+        if action == "canales":
+            await query.answer()
+            txt, chs = await _render_channels_text(user_id)
+            with contextlib.suppress(Exception):
+                await query.message.edit_text(
+                    txt,
+                    reply_markup=build_channels_list_keyboard(chs),
+                    disable_web_page_preview=True,
                 )
             return
 
@@ -1344,6 +1812,7 @@ def register_user_handlers(
                 "id",
                 "auto",
                 "leech",
+                "canales",
                 "ls",
                 "extract",
                 "unzip",
@@ -1401,9 +1870,66 @@ def register_user_handlers(
                 await message.reply_text(f"⚠️ {exc}")
             return
 
-        # 1. Inputs interactivos del panel inline (/ls contraseña, comprimido contraseña, o DraftSession)
+        # 1. Inputs interactivos del panel inline (/ls, comprimido, canales, rango capítulos o DraftSession)
         if user_id in awaiting_input:
             sid, mode = awaiting_input.pop(user_id)
+
+            if mode == "add_channel":
+                if text.lower() in {"cancelar", "cancel"}:
+                    with contextlib.suppress(Exception):
+                        await message.delete()
+                    return
+                try:
+                    safe_url = await _validate_external_url(text)
+                except Exception as exc:
+                    awaiting_input[user_id] = (sid, "add_channel")
+                    await message.reply_text(f"❌ {exc}\nEnvía un enlace válido o `cancelar`.")
+                    return
+                ch = await db.add_watched_channel(
+                    user_id=user_id,
+                    chat_id=message.chat.id,
+                    channel_url=safe_url,
+                    channel_name=urlparse(safe_url).path.strip("/")[:48] or urlparse(safe_url).netloc,
+                    post_action="raw",
+                    max_height=None,
+                )
+                await message.reply_text(
+                    _render_channel_detail_text(ch),
+                    reply_markup=build_channel_detail_keyboard(ch),
+                    disable_web_page_preview=True,
+                )
+                return
+
+            if mode == "web_range":
+                if text.lower() in {"cancelar", "cancel"}:
+                    with contextlib.suppress(Exception):
+                        await message.delete()
+                    return
+                wdraft = web_drafts.get(sid)
+                if not wdraft:
+                    await message.reply_text("⚠️ Esa captura web expiró. Reenvía el enlace.")
+                    return
+                chosen_chaps = parse_episode_range(text, wdraft.sniff_result.chapters)
+                if not chosen_chaps:
+                    awaiting_input[user_id] = (sid, "web_range")
+                    await message.reply_text(
+                        "❌ Rango inválido. Escribe por ejemplo `2-6`, `1,3,5`, `3` o `todos` *(o `cancelar`)*."
+                    )
+                    return
+                web_drafts.pop(sid, None)
+                with contextlib.suppress(Exception):
+                    await message.delete()
+                queued, skipped = await _enqueue_web_chapters(wdraft, chosen_chaps, wdraft.message)
+                dup_note = f"\n♻️ **Omitidos (ya descargados/en cola):** `{skipped}`" if skipped else ""
+                with contextlib.suppress(Exception):
+                    await wdraft.message.edit_text(
+                        f"📚 **Rango de Capítulos Encolado**\n"
+                        f"`{DIVIDER}`\n"
+                        f"├ **Encolados:** `{queued}` capítulos (`{text}`)\n"
+                        f"└ **Modo:** `{'Comprimir' if wdraft.mode_compress else 'Solo Descargar'}`"
+                        f"{dup_note}"
+                    )
+                return
 
             if mode == "arc_pw":
                 draft = archive_drafts.pop(sid, None)
@@ -2123,6 +2649,7 @@ def register_user_handlers(
                 source_is_direct=bool(session.url_info and session.url_info.is_direct),
                 over_2gb_mode=session.over_2gb_mode,
                 resolved_host=session.url_info.resolved_host if session.url_info else None,
+                dedup_key=session.dedup_key,
             )
             pos = await queue_mgr.enqueue(job)
             await query.answer(f"Descarga directa encolada (#{pos})")
@@ -2217,6 +2744,7 @@ def register_user_handlers(
                 source_is_direct=bool(session.url_info and session.url_info.is_direct),
                 over_2gb_mode=session.over_2gb_mode,
                 resolved_host=session.url_info.resolved_host if session.url_info else None,
+                dedup_key=session.dedup_key,
             )
             pos = await queue_mgr.enqueue(job)
             await query.answer(f"Encolado (#{pos})")
@@ -2302,6 +2830,12 @@ def register_user_handlers(
     async def cb_cancel_job(_client: Client, query: CallbackQuery) -> None:
         job_id = query.data.split(":", 2)[2]
         ok, msg = await queue_mgr.cancel_job(job_id, query.from_user.id)
+        await query.answer(msg, show_alert=not ok)
+
+    @app.on_callback_query(filters.regex(r"^job:stop:"))
+    async def cb_stop_job(_client: Client, query: CallbackQuery) -> None:
+        job_id = query.data.split(":", 2)[2]
+        ok, msg = await queue_mgr.request_stop_job(job_id, query.from_user.id)
         await query.answer(msg, show_alert=not ok)
 
     # ── Botón rápido "Re-comprimir a 1.90 GB (para Telegram)" ─────────────────
@@ -3062,4 +3596,384 @@ def register_user_handlers(
             pos = await queue_mgr.enqueue(job)
             await query.answer(f"Encolado (#{pos})")
             return
+
+    # ── Callbacks de Directos DVR, Sniffer Web / Capítulos, Dedup y /canales ──
+
+    @app.on_callback_query(filters.regex(r"^liveurl:"))
+    async def cb_live_url(_client: Client, query: CallbackQuery) -> None:
+        parts = query.data.split(":")
+        if len(parts) < 3:
+            await query.answer()
+            return
+        tok, action = parts[1], parts[2]
+        draft = live_drafts.get(tok)
+        if not draft:
+            await query.answer("Esta sesión de directo expiró. Reenvía el enlace.", show_alert=True)
+            return
+        if query.from_user.id != draft.user_id and query.from_user.id != config.owner_id:
+            await query.answer("Solo quien envió el enlace puede controlarlo.", show_alert=True)
+            return
+
+        if action == "res" and len(parts) >= 4:
+            val = parts[3]
+            draft.selected_height = None if val == "auto" else int(val)
+            await query.answer(f"Calidad: {f'{draft.selected_height}p' if draft.selected_height else 'Mejor'}")
+            with contextlib.suppress(Exception):
+                await draft.message.edit_text(
+                    _build_live_draft_text(draft),
+                    reply_markup=build_live_url_keyboard(
+                        tok, draft.url_info.formats, draft.selected_height, draft.post_action
+                    ),
+                )
+            return
+
+        if action == "act" and len(parts) >= 4 and parts[3] in {"raw", "compress"}:
+            draft.post_action = parts[3]  # type: ignore[assignment]
+            await query.answer(
+                "🎬 Comprimir al acabar" if draft.post_action == "compress" else "📤 Subir tal cual"
+            )
+            with contextlib.suppress(Exception):
+                await draft.message.edit_text(
+                    _build_live_draft_text(draft),
+                    reply_markup=build_live_url_keyboard(
+                        tok, draft.url_info.formats, draft.selected_height, draft.post_action
+                    ),
+                )
+            return
+
+        if action == "follow":
+            ch = await db.add_watched_channel(
+                user_id=draft.user_id,
+                chat_id=draft.chat_id,
+                channel_url=draft.url,
+                channel_name=draft.title[:48],
+                post_action=draft.post_action,
+                max_height=draft.selected_height,
+            )
+            await query.answer(
+                f"Canal guardado en /canales (#{ch.id}). Puedes editar su URL base en /canales.",
+                show_alert=True,
+            )
+            return
+
+        if action == "cancel":
+            live_drafts.pop(tok, None)
+            await query.answer("Cancelado")
+            with contextlib.suppress(Exception):
+                await draft.message.edit_text("✖ Grabación de directo cancelada.")
+            return
+
+        if action == "start":
+            live_drafts.pop(tok, None)
+            act_kind: ActionKind = (
+                "record_live_compress" if draft.post_action == "compress" else "record_live_raw"
+            )
+            job_id = secrets.token_hex(4)
+            job = CompressionJob(
+                job_id=job_id,
+                user_id=draft.user_id,
+                user_label=draft.user_label,
+                chat_id=draft.chat_id,
+                status_message=draft.message,
+                filename=draft.filename,
+                options=draft.options.clone(),
+                source_url=draft.url,
+                download_max_height=draft.selected_height,
+                expected_size=1500 * 1024 * 1024,
+                action_kind=act_kind,
+                expect_video=True,
+                try_dvr=True,
+                dedup_key=draft.dedup_key,
+            )
+            pos = await queue_mgr.enqueue(job)
+            await query.answer(f"Grabación DVR encolada (#{pos})")
+            with contextlib.suppress(Exception):
+                await draft.message.edit_text(
+                    f"🔴 **Directo DVR · En Cola (#{pos})**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Directo:** `{draft.title[:56]}`\n"
+                    f"├ **Calidad:** `{f'{draft.selected_height}p' if draft.selected_height else 'Mejor'}` · "
+                    f"**Al acabar:** `{'Comprimir' if draft.post_action == 'compress' else 'Tal cual'}`\n"
+                    f"└ **Trabajo:** `{job_id}`",
+                    reply_markup=build_live_recording_keyboard(job_id),
+                )
+
+    @app.on_callback_query(filters.regex(r"^webcap:"))
+    async def cb_web_capture(_client: Client, query: CallbackQuery) -> None:
+        parts = query.data.split(":")
+        if len(parts) < 3:
+            await query.answer()
+            return
+        tok, action = parts[1], parts[2]
+        draft = web_drafts.get(tok)
+        if not draft:
+            await query.answer("Esta captura web expiró. Reenvía el enlace.", show_alert=True)
+            return
+        if query.from_user.id != draft.user_id and query.from_user.id != config.owner_id:
+            await query.answer("Solo quien envió el enlace puede controlarlo.", show_alert=True)
+            return
+
+        if action == "cancel":
+            web_drafts.pop(tok, None)
+            awaiting_input.pop(draft.user_id, None)
+            await query.answer("Cancelado")
+            with contextlib.suppress(Exception):
+                await draft.message.edit_text("✖ Captura web cancelada.")
+            return
+
+        if action == "res" and len(parts) >= 4:
+            val = parts[3]
+            draft.selected_height = None if val == "auto" else int(val)
+            await query.answer(
+                f"Calidad: {f'{draft.selected_height}p' if draft.selected_height else 'Mejor auto'}"
+            )
+            with contextlib.suppress(Exception):
+                await draft.message.edit_text(
+                    _build_web_capture_text(draft),
+                    reply_markup=build_web_capture_keyboard(
+                        tok,
+                        draft.url_info,
+                        draft.selected_height,
+                        draft.mode_compress,
+                        len(draft.sniff_result.chapters),
+                    ),
+                )
+            return
+
+        if action == "mode" and len(parts) >= 4:
+            draft.mode_compress = parts[3] == "compress"
+            await query.answer("🎬 Comprimir" if draft.mode_compress else "⬇️ Solo Descargar")
+            with contextlib.suppress(Exception):
+                await draft.message.edit_text(
+                    _build_web_capture_text(draft),
+                    reply_markup=build_web_capture_keyboard(
+                        tok,
+                        draft.url_info,
+                        draft.selected_height,
+                        draft.mode_compress,
+                        len(draft.sniff_result.chapters),
+                    ),
+                )
+            return
+
+        if action == "range":
+            awaiting_input[draft.user_id] = (tok, "web_range")
+            await query.answer("Escribe el rango de capítulos (ej. 2-6)")
+            await draft.message.reply_text(
+                f"🔢 **Elegir Rango de Capítulos (`{len(draft.sniff_result.chapters)}` detectados)**\n"
+                "Escribe por ejemplo `2-6`, `1,3,5` o `todos` *(o `cancelar` para volver)*."
+            )
+            return
+
+        if action == "one":
+            web_drafts.pop(tok, None)
+            st0 = draft.sniff_result.streams[0]
+            dl_url = st0.stream_url
+            if st0.kind == "direct" and draft.selected_height and draft.selected_height in draft.url_info.variant_urls:
+                dl_url = draft.url_info.variant_urls[draft.selected_height]
+            act_kind: ActionKind = "compress" if draft.mode_compress else "download_only"
+            job_id = secrets.token_hex(4)
+            job = CompressionJob(
+                job_id=job_id,
+                user_id=draft.user_id,
+                user_label=draft.user_label,
+                chat_id=draft.chat_id,
+                status_message=draft.message,
+                filename=draft.filename,
+                options=draft.options.clone(),
+                source_url=dl_url,
+                download_max_height=draft.selected_height,
+                expected_size=st0.size_bytes or (450 * 1024 * 1024),
+                action_kind=act_kind,
+                expect_video=True,
+                custom_headers=dict(draft.url_info.custom_headers),
+                custom_cookies=dict(draft.url_info.custom_cookies),
+                dedup_key=draft.dedup_key,
+            )
+            pos = await queue_mgr.enqueue(job)
+            await query.answer(f"Encolado (#{pos})")
+            with contextlib.suppress(Exception):
+                await draft.message.edit_text(
+                    f"🌐 **Captura Web · En Cola (#{pos})**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Archivo:** `{draft.filename[:56]}`\n"
+                    f"├ **Calidad:** `{f'{draft.selected_height}p' if draft.selected_height else 'Mejor auto'}` · "
+                    f"`{'Comprimir' if draft.mode_compress else 'Solo Descargar'}`\n"
+                    f"└ **Trabajo:** `{job_id}`",
+                    reply_markup=build_job_cancel_keyboard(job_id),
+                )
+            return
+
+        if action == "all":
+            web_drafts.pop(tok, None)
+            queued, skipped = await _enqueue_web_chapters(
+                draft, draft.sniff_result.chapters, draft.message
+            )
+            await query.answer(f"{queued} capítulos encolados")
+            dup_note = f"\n♻️ **Omitidos (ya procesados/en cola):** `{skipped}`" if skipped else ""
+            with contextlib.suppress(Exception):
+                await draft.message.edit_text(
+                    f"📚 **Todos los Capítulos Encolados**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Encolados:** `{queued}` capítulos\n"
+                    f"├ **Calidad:** `{f'{draft.selected_height}p' if draft.selected_height else 'Mejor auto'}`\n"
+                    f"└ **Modo:** `{'Comprimir' if draft.mode_compress else 'Solo Descargar'}`"
+                    f"{dup_note}"
+                )
+
+    @app.on_callback_query(filters.regex(r"^dedup:(go|cancel):"))
+    async def cb_dedup_prompt(_client: Client, query: CallbackQuery) -> None:
+        parts = query.data.split(":", 2)
+        if len(parts) < 3:
+            await query.answer()
+            return
+        action, tok = parts[1], parts[2]
+        draft = dedup_drafts.get(tok)
+        if not draft:
+            await query.answer("Esta confirmación expiró.", show_alert=True)
+            return
+        if query.from_user.id != draft.user_id and query.from_user.id != config.owner_id:
+            await query.answer("Solo quien envió el enlace puede decidir.", show_alert=True)
+            return
+
+        dedup_drafts.pop(tok, None)
+        if action == "cancel":
+            await query.answer("Omitido")
+            with contextlib.suppress(Exception):
+                await query.message.edit_text("♻️ Enlace duplicado omitido.")
+            return
+
+        await query.answer("Reprocesando enlace...")
+        with contextlib.suppress(Exception):
+            await query.message.delete()
+        await _handle_url_request(
+            message=draft.prompt_message,
+            user_id=draft.user_id,
+            user_label=draft.user_label,
+            url_text=draft.url,
+            force_leech=draft.force_leech,
+            bypass_dedup=True,
+        )
+
+    @app.on_callback_query(filters.regex(r"^ch:"))
+    async def cb_channels(_client: Client, query: CallbackQuery) -> None:
+        user_id = query.from_user.id
+        if not await db.is_authorized(user_id, config.owner_id):
+            await query.answer("Acceso restringido.", show_alert=True)
+            return
+
+        parts = query.data.split(":")
+        action = parts[1] if len(parts) > 1 else ""
+
+        if action == "back":
+            await query.answer()
+            txt, chs = await _render_channels_text(user_id)
+            with contextlib.suppress(Exception):
+                await query.message.edit_text(
+                    txt,
+                    reply_markup=build_channels_list_keyboard(chs),
+                    disable_web_page_preview=True,
+                )
+            return
+
+        if action == "add":
+            awaiting_input[user_id] = ("channels", "add_channel")
+            await query.answer("Envía la URL del canal")
+            await query.message.reply_text(
+                "➕ **Añadir Canal a Seguimiento Automático**\n"
+                "Envía el enlace del canal (ej. `https://www.youtube.com/@Nombre` o `https://www.twitch.tv/canal`) "
+                "*(o escribe `cancelar`)*."
+            )
+            return
+
+        if action == "clearhist":
+            cleared = await db.clear_processed_history()
+            await query.answer(f"Historial limpiado ({cleared} registros)", show_alert=True)
+            txt, chs = await _render_channels_text(user_id)
+            with contextlib.suppress(Exception):
+                await query.message.edit_text(
+                    txt,
+                    reply_markup=build_channels_list_keyboard(chs),
+                    disable_web_page_preview=True,
+                )
+            return
+
+        if action == "checkall":
+            await query.answer("Comprobando canales...")
+            if live_monitor is not None:
+                started = await live_monitor.check_all_channels()
+                await query.message.reply_text(
+                    f"🔍 Comprobación completada (`{started}` nuevos directos iniciados)."
+                )
+            else:
+                await query.message.reply_text("⚠️ Monitor de canales no iniciado.")
+            return
+
+        if len(parts) < 3 or not parts[2].isdigit():
+            await query.answer()
+            return
+        cid = int(parts[2])
+        ch = await db.get_watched_channel(cid)
+        if not ch:
+            await query.answer("Ese canal ya fue eliminado.", show_alert=True)
+            txt, chs = await _render_channels_text(user_id)
+            with contextlib.suppress(Exception):
+                await query.message.edit_text(
+                    txt,
+                    reply_markup=build_channels_list_keyboard(chs),
+                    disable_web_page_preview=True,
+                )
+            return
+        if ch.user_id != user_id and user_id != config.owner_id:
+            await query.answer("No puedes editar canales de otro usuario.", show_alert=True)
+            return
+
+        if action == "open":
+            await query.answer()
+        elif action == "mode":
+            await db.toggle_watched_channel_action(cid)
+            ch = await db.get_watched_channel(cid) or ch
+            await query.answer(
+                "Al detectar: Comprimir" if ch.post_action == "compress" else "Al detectar: Tal cual"
+            )
+        elif action == "res":
+            cycle: list[int | None] = [None, 1080, 720, 480]
+            cur_idx = cycle.index(ch.max_height) if ch.max_height in cycle else 0
+            nxt_h = cycle[(cur_idx + 1) % len(cycle)]
+            await db.set_watched_channel_height(cid, nxt_h)
+            ch = await db.get_watched_channel(cid) or ch
+            await query.answer(f"Calidad: {f'{nxt_h}p' if nxt_h else 'Máxima'}")
+        elif action == "toggle":
+            new_st = await db.toggle_watched_channel(cid)
+            ch = await db.get_watched_channel(cid) or ch
+            await query.answer("Seguimiento reanudado" if new_st else "Seguimiento pausado")
+        elif action == "check":
+            await query.answer("Comprobando canal...")
+            if live_monitor is not None:
+                ok, info_msg = await live_monitor.check_channel_now(cid)
+                await query.message.reply_text(info_msg, disable_web_page_preview=True)
+            else:
+                res = await probe_channel_live_status(ch.channel_url)
+                await query.message.reply_text(
+                    "🔴 Canal en vivo." if res.get("is_live") else "⚫ El canal no está en vivo ahora."
+                )
+            ch = await db.get_watched_channel(cid) or ch
+        elif action == "del":
+            await db.delete_watched_channel(cid)
+            await query.answer("Canal eliminado")
+            txt, chs = await _render_channels_text(user_id)
+            with contextlib.suppress(Exception):
+                await query.message.edit_text(
+                    txt,
+                    reply_markup=build_channels_list_keyboard(chs),
+                    disable_web_page_preview=True,
+                )
+            return
+
+        with contextlib.suppress(Exception):
+            await query.message.edit_text(
+                _render_channel_detail_text(ch),
+                reply_markup=build_channel_detail_keyboard(ch),
+                disable_web_page_preview=True,
+            )
 

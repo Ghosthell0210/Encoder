@@ -11,8 +11,59 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import aiosqlite
+
+
+_TRACKING_QUERY_PARAMS = {
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "fbclid",
+    "gclid",
+    "igshid",
+    "si",
+    "feature",
+    "pp",
+    "ref",
+    "ref_src",
+    "s",
+    "t",
+}
+
+
+def make_canonical_item_key(
+    url: str,
+    media_id: str | None = None,
+    extractor: str | None = None,
+) -> str:
+    """Genera una clave canónica persistente para evitar descargas o grabaciones duplicadas."""
+    clean_id = (media_id or "").strip()
+    clean_ext = (extractor or "").strip().lower().split(":", 1)[0]
+    if clean_id and clean_ext and clean_ext not in {"generic", "http"}:
+        return f"media:{clean_ext}:{clean_id}"
+
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "https").lower()
+    netloc = parsed.netloc.lower()
+    if netloc.startswith("www."):
+        netloc = netloc[4:]
+    path = (parsed.path or "/").rstrip("/") or "/"
+    kept_params = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+        if k.lower() not in _TRACKING_QUERY_PARAMS
+    ]
+    kept_params.sort()
+    query = urlencode(kept_params)
+    normalized = urlunparse((scheme, netloc, path, "", query, ""))
+    return f"url:{normalized}"
 
 
 @dataclass(slots=True)
@@ -66,6 +117,31 @@ class ResourceReport:
     max_disk_bytes: int
     avg_disk_bytes: int
     recent: list[JobMetricRecord]
+
+
+@dataclass(slots=True)
+class WatchedChannelRecord:
+    id: int
+    user_id: int
+    chat_id: int
+    channel_url: str
+    channel_name: str
+    post_action: str  # "raw" | "compress"
+    max_height: int | None
+    enabled: bool
+    last_live_id: str
+    last_checked_at: int
+    created_at: int
+
+
+@dataclass(slots=True)
+class ProcessedHistoryRecord:
+    item_key: str
+    title: str
+    source_url: str
+    file_size: int
+    action_kind: str
+    created_at: int
 
 
 class Database:
@@ -134,6 +210,30 @@ class Database:
                 peak_cpu_pct REAL NOT NULL,
                 avg_cpu_pct REAL NOT NULL,
                 peak_disk_bytes INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS watched_channels (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                chat_id INTEGER NOT NULL,
+                channel_url TEXT NOT NULL,
+                channel_name TEXT NOT NULL DEFAULT '',
+                post_action TEXT NOT NULL DEFAULT 'raw',
+                max_height INTEGER,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_live_id TEXT NOT NULL DEFAULT '',
+                last_checked_at INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                UNIQUE(user_id, channel_url)
+            );
+
+            CREATE TABLE IF NOT EXISTS processed_history (
+                item_key TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                source_url TEXT NOT NULL DEFAULT '',
+                file_size INTEGER NOT NULL DEFAULT 0,
+                action_kind TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL
             );
             """
@@ -570,3 +670,207 @@ class Database:
         cursor = await self.conn.execute("DELETE FROM job_metrics;")
         await self.conn.commit()
         return cursor.rowcount
+
+    # ── Canales en vivo seguidos (/canales) ───────────────────────────────────
+
+    @staticmethod
+    def _row_to_channel(r: aiosqlite.Row) -> WatchedChannelRecord:
+        return WatchedChannelRecord(
+            id=int(r["id"]),
+            user_id=int(r["user_id"]),
+            chat_id=int(r["chat_id"]),
+            channel_url=str(r["channel_url"]),
+            channel_name=str(r["channel_name"] or ""),
+            post_action=str(r["post_action"] or "raw"),
+            max_height=int(r["max_height"]) if r["max_height"] is not None else None,
+            enabled=bool(r["enabled"]),
+            last_live_id=str(r["last_live_id"] or ""),
+            last_checked_at=int(r["last_checked_at"] or 0),
+            created_at=int(r["created_at"]),
+        )
+
+    async def add_watched_channel(
+        self,
+        user_id: int,
+        chat_id: int,
+        channel_url: str,
+        channel_name: str = "",
+        post_action: str = "raw",
+        max_height: int | None = None,
+    ) -> WatchedChannelRecord:
+        clean_url = channel_url.strip()
+        clean_action = "compress" if post_action == "compress" else "raw"
+        now = int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO watched_channels (
+                user_id, chat_id, channel_url, channel_name,
+                post_action, max_height, enabled, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+            ON CONFLICT(user_id, channel_url) DO UPDATE SET
+                chat_id = excluded.chat_id,
+                channel_name = CASE WHEN excluded.channel_name != '' THEN excluded.channel_name ELSE watched_channels.channel_name END,
+                post_action = excluded.post_action,
+                max_height = excluded.max_height,
+                enabled = 1;
+            """,
+            (user_id, chat_id, clean_url, channel_name.strip()[:80], clean_action, max_height, now),
+        )
+        await self.conn.commit()
+        async with self.conn.execute(
+            "SELECT * FROM watched_channels WHERE user_id = ? AND channel_url = ?;",
+            (user_id, clean_url),
+        ) as cursor:
+            row = await cursor.fetchone()
+            assert row is not None
+            return self._row_to_channel(row)
+
+    async def list_watched_channels(
+        self,
+        user_id: int | None = None,
+        only_enabled: bool = False,
+    ) -> list[WatchedChannelRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if user_id is not None:
+            clauses.append("user_id = ?")
+            params.append(user_id)
+        if only_enabled:
+            clauses.append("enabled = 1")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        async with self.conn.execute(
+            f"SELECT * FROM watched_channels {where} ORDER BY id ASC;",
+            params,
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [self._row_to_channel(r) for r in rows]
+
+    async def get_watched_channel(self, channel_id: int) -> WatchedChannelRecord | None:
+        async with self.conn.execute(
+            "SELECT * FROM watched_channels WHERE id = ?;", (channel_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            return self._row_to_channel(row) if row else None
+
+    async def toggle_watched_channel(self, channel_id: int) -> bool | None:
+        rec = await self.get_watched_channel(channel_id)
+        if rec is None:
+            return None
+        new_val = not rec.enabled
+        await self.conn.execute(
+            "UPDATE watched_channels SET enabled = ? WHERE id = ?;",
+            (1 if new_val else 0, channel_id),
+        )
+        await self.conn.commit()
+        return new_val
+
+    async def toggle_watched_channel_action(self, channel_id: int) -> str | None:
+        rec = await self.get_watched_channel(channel_id)
+        if rec is None:
+            return None
+        new_action = "compress" if rec.post_action != "compress" else "raw"
+        await self.conn.execute(
+            "UPDATE watched_channels SET post_action = ? WHERE id = ?;",
+            (new_action, channel_id),
+        )
+        await self.conn.commit()
+        return new_action
+
+    async def set_watched_channel_height(self, channel_id: int, max_height: int | None) -> None:
+        await self.conn.execute(
+            "UPDATE watched_channels SET max_height = ? WHERE id = ?;",
+            (max_height, channel_id),
+        )
+        await self.conn.commit()
+
+    async def update_channel_check_state(
+        self,
+        channel_id: int,
+        last_live_id: str | None = None,
+        channel_name: str | None = None,
+    ) -> None:
+        now = int(time.time())
+        sets = ["last_checked_at = ?"]
+        params: list[Any] = [now]
+        if last_live_id is not None:
+            sets.append("last_live_id = ?")
+            params.append(last_live_id.strip()[:120])
+        if channel_name:
+            sets.append("channel_name = ?")
+            params.append(channel_name.strip()[:80])
+        params.append(channel_id)
+        await self.conn.execute(
+            f"UPDATE watched_channels SET {', '.join(sets)} WHERE id = ?;",
+            params,
+        )
+        await self.conn.commit()
+
+    async def delete_watched_channel(self, channel_id: int) -> bool:
+        cursor = await self.conn.execute(
+            "DELETE FROM watched_channels WHERE id = ?;", (channel_id,)
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
+    # ── Historial anti-duplicados ─────────────────────────────────────────────
+
+    async def is_item_processed(self, item_key: str) -> ProcessedHistoryRecord | None:
+        clean = (item_key or "").strip()
+        if not clean:
+            return None
+        async with self.conn.execute(
+            "SELECT item_key, title, source_url, file_size, action_kind, created_at FROM processed_history WHERE item_key = ?;",
+            (clean,),
+        ) as cursor:
+            r = await cursor.fetchone()
+            if not r:
+                return None
+            return ProcessedHistoryRecord(
+                item_key=str(r["item_key"]),
+                title=str(r["title"] or ""),
+                source_url=str(r["source_url"] or ""),
+                file_size=int(r["file_size"] or 0),
+                action_kind=str(r["action_kind"] or ""),
+                created_at=int(r["created_at"] or 0),
+            )
+
+    async def record_processed_item(
+        self,
+        item_key: str,
+        title: str = "",
+        source_url: str = "",
+        file_size: int = 0,
+        action_kind: str = "",
+    ) -> None:
+        clean = (item_key or "").strip()
+        if not clean:
+            return
+        now = int(time.time())
+        await self.conn.execute(
+            """
+            INSERT INTO processed_history (item_key, title, source_url, file_size, action_kind, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(item_key) DO UPDATE SET
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE processed_history.title END,
+                source_url = CASE WHEN excluded.source_url != '' THEN excluded.source_url ELSE processed_history.source_url END,
+                file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE processed_history.file_size END,
+                action_kind = CASE WHEN excluded.action_kind != '' THEN excluded.action_kind ELSE processed_history.action_kind END,
+                created_at = excluded.created_at;
+            """,
+            (clean[:320], title.strip()[:140], source_url.strip()[:512], int(file_size), action_kind[:40], now),
+        )
+        await self.conn.execute(
+            """
+            DELETE FROM processed_history
+            WHERE item_key NOT IN (
+                SELECT item_key FROM processed_history ORDER BY created_at DESC LIMIT 2000
+            );
+            """
+        )
+        await self.conn.commit()
+
+    async def clear_processed_history(self) -> int:
+        cursor = await self.conn.execute("DELETE FROM processed_history;")
+        await self.conn.commit()
+        return cursor.rowcount
+

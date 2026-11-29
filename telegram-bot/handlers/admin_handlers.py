@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from hydrogram import Client, filters
 from hydrogram.types import CallbackQuery, Message
@@ -14,16 +16,22 @@ from config import BotConfig
 from core.database import Database
 from core.git_updater import pull_from_github, restart_process
 from core.logger_setup import read_last_log_lines
+from core.module_auditor import format_audit_report, pre_restart_validate
 from core.queue_manager import QueueManager
 from core.resource_monitor import recommended_panel_specs, sample_live_resources
 from core.ui_helpers import (
     DIVIDER,
     build_admin_keyboard,
+    build_audit_keyboard,
     build_live_keyboard,
     human_bytes,
     human_duration,
 )
 from core.user_session import UserSessionManager
+
+if TYPE_CHECKING:
+    from core.module_auditor import ModuleAuditor
+    from core.self_healer import SelfHealingSupervisor
 
 
 def _format_log_block(title: str, content: str) -> str:
@@ -38,6 +46,9 @@ def register_admin_handlers(
     db: Database,
     queue_mgr: QueueManager,
     user_session: UserSessionManager,
+    module_auditor: ModuleAuditor | None = None,
+    self_healer: SelfHealingSupervisor | None = None,
+    on_restart_requested: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
     log_file = config.data_dir / "bot.log"
 
@@ -68,6 +79,17 @@ def register_admin_handlers(
         dump_label = dump_id if dump_id and dump_id != "0" else "Mensajes Guardados"
         log_size = human_bytes(log_file.stat().st_size) if log_file.exists() else "0 B"
 
+        audit_lbl = "Sin auditar"
+        if module_auditor and module_auditor.latest_report:
+            rep = module_auditor.latest_report
+            audit_lbl = f"{rep.ok_count}/{len(rep.results)} OK" + (
+                f" ({rep.fail_count} fallos)" if rep.fail_count else ""
+            )
+        heal_lbl = "OFF"
+        if self_healer:
+            st = self_healer.stats
+            heal_lbl = f"ON · tareas={st.internal_restarts} · proc={st.process_restarts}"
+
         text = (
             "🛡 **Panel de Administración**\n"
             f"`{DIVIDER}`\n\n"
@@ -81,6 +103,7 @@ def register_admin_handlers(
             f"├ **Acceso:** `{'Lista Blanca' if access_mode == 'private' else 'Público'}` (`{len(users)}` usuarios)\n"
             f"├ **Host >2 GB:** `{uploader}` · **Canal puente:** `{dump_label}`\n"
             f"├ **Cuenta:** `{user_session.status_label()}`\n"
+            f"├ **Auto-Reparación:** `{heal_lbl}` · **Módulos:** `{audit_lbl}`\n"
             f"└ **Logs:** `{log_size}` · **Auto-Log:** `{'ON' if error_alerts else 'OFF'}`\n\n"
             "📊 **Acumulado**\n"
             f"├ **Videos:** `{stats.total_jobs}` · **Enlaces >2 GB:** `{stats.total_link_deliveries}`\n"
@@ -434,11 +457,7 @@ def register_admin_handlers(
         count = await queue_mgr.cancel_all()
         await message.reply_text(f"🛑 Se cancelaron `{count}` trabajos activos/en cola.")
 
-    @app.on_message(filters.private & filters.command("update"))
-    async def cmd_update(_client: Client, message: Message) -> None:
-        if not message.from_user or not _is_owner(message.from_user.id):
-            return
-        status = await message.reply_text("🔄 Buscando actualizaciones en GitHub...")
+    async def _execute_update_flow(status: Message) -> None:
         ok, msg, changed = await pull_from_github(Path.cwd())
         if not ok:
             await status.edit_text(f"❌ {msg}")
@@ -446,8 +465,67 @@ def register_admin_handlers(
         if not changed:
             await status.edit_text(f"✅ {msg}")
             return
-        await status.edit_text(f"✅ {msg}\n♻️ Reiniciando bot...")
-        restart_process()
+
+        await status.edit_text(f"✅ {msg}\n🧪 Pre-auditando módulos actualizados antes de reiniciar...")
+        val_ok, val_errors = await pre_restart_validate(config.base_dir)
+        if not val_ok:
+            err_block = "\n".join(f"• `{line[:160]}`" for line in val_errors[:6])
+            await status.edit_text(
+                f"⚠️ **Actualización descargada pero falló la pre-auditoría**\n"
+                f"`{DIVIDER}`\n"
+                f"{msg}\n\n"
+                "Se detuvo el reinicio automático para proteger el bot. Errores detectados:\n"
+                f"{err_block}"
+            )
+            return
+
+        await db.set_setting("pending_post_update_audit", "1")
+        await status.edit_text(
+            f"✅ {msg}\n"
+            "🧪 Pre-auditoría OK. ♻️ Reiniciando bot para completar la auditoría en vivo..."
+        )
+        if on_restart_requested is not None:
+            await on_restart_requested()
+        else:
+            restart_process()
+
+    @app.on_message(filters.private & filters.command("update"))
+    async def cmd_update(_client: Client, message: Message) -> None:
+        if not message.from_user or not _is_owner(message.from_user.id):
+            return
+        status = await message.reply_text("🔄 Buscando actualizaciones en GitHub...")
+        await _execute_update_flow(status)
+
+    @app.on_message(filters.private & filters.command("audit"))
+    async def cmd_audit(_client: Client, message: Message) -> None:
+        if not message.from_user or not _is_owner(message.from_user.id):
+            await message.reply_text("⛔ Comando exclusivo del administrador.")
+            return
+        if module_auditor is None:
+            await message.reply_text("⚠️ El Auditor de módulos no está disponible.")
+            return
+        status = await message.reply_text("🧪 Auditando todos los módulos y plugins del bot...")
+        report = await module_auditor.run_full_audit(trigger="manual")
+        await status.edit_text(
+            format_audit_report(report),
+            reply_markup=build_audit_keyboard(),
+        )
+
+    @app.on_callback_query(filters.regex(r"^audit:refresh$"))
+    async def cb_audit_refresh(_client: Client, query: CallbackQuery) -> None:
+        if not _is_owner(query.from_user.id):
+            await query.answer("Solo el administrador puede auditar módulos.", show_alert=True)
+            return
+        if module_auditor is None:
+            await query.answer("Auditor no disponible.", show_alert=True)
+            return
+        await query.answer("Ejecutando auditoría...")
+        report = await module_auditor.run_full_audit(trigger="manual")
+        with contextlib.suppress(Exception):
+            await query.message.edit_text(
+                format_audit_report(report),
+                reply_markup=build_audit_keyboard(),
+            )
 
     # ── Callbacks inline de /admin ────────────────────────────────────────────
 
@@ -529,18 +607,23 @@ def register_admin_handlers(
             await query.answer(f"Autorizados ({len(users)}): {summary}", show_alert=True)
             return
 
+        elif action == "audit":
+            if module_auditor is None:
+                await query.answer("Auditor no disponible", show_alert=True)
+                return
+            await query.answer("Auditando módulos...")
+            report = await module_auditor.run_full_audit(trigger="manual")
+            with contextlib.suppress(Exception):
+                await query.message.edit_text(
+                    format_audit_report(report),
+                    reply_markup=build_audit_keyboard(),
+                )
+            return
+
         elif action == "update":
             await query.answer("Buscando actualizaciones en GitHub...")
             status = await query.message.reply_text("🔄 Buscando actualizaciones en GitHub...")
-            ok, msg, changed = await pull_from_github(Path.cwd())
-            if not ok:
-                await status.edit_text(f"❌ {msg}")
-                return
-            if not changed:
-                await status.edit_text(f"✅ {msg}")
-                return
-            await status.edit_text(f"✅ {msg}\n♻️ Reiniciando bot...")
-            restart_process()
+            await _execute_update_flow(status)
             return
 
         elif action == "refresh":

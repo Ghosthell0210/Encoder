@@ -258,6 +258,8 @@ class BotConfig:
 
     # Intervalo de actualización de mensajes en Telegram (evita FloodWait)
     progress_interval_sec: float = 3.5
+    # Intervalo en segundos para revisar canales en vivo (/canales)
+    live_monitor_interval_sec: int = 180
 
     @classmethod
     def from_env(cls) -> BotConfig:
@@ -376,4 +378,5 @@ class BotConfig:
             links_dir=links_dir,
             db_path=db_path,
             progress_interval_sec=max(2.0, _env_float("PROGRESS_INTERVAL_SEC", 3.5)),
+            live_monitor_interval_sec=max(45, _env_int("LIVE_MONITOR_INTERVAL_SEC", 180)),
         )

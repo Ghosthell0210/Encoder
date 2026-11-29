@@ -138,8 +138,24 @@ install_python_deps() {
   python3 -m pip install --upgrade --quiet --user -r "${REQ_FILE}"
 }
 
+install_playwright_browser() {
+  if ! python3 -c "import playwright" >/dev/null 2>&1; then
+    return 0
+  fi
+  log "Instalando navegador Chromium headless para captura web (Playwright)..."
+  if [ "$(id -u)" -eq 0 ] || [ -n "${SUDO}" ]; then
+    ${SUDO} python3 -m playwright install chromium --with-deps >/dev/null 2>&1 || \
+      python3 -m playwright install chromium || \
+      warn "No se pudo completar Chromium headless automáticamente; el resto del bot funcionará normal."
+  else
+    python3 -m playwright install chromium || \
+      warn "No se pudo instalar Chromium sin root (puede requerir librerías del sistema)."
+  fi
+}
+
 install_system_packages
 install_python_deps
+install_playwright_browser
 
 log "Verificando binarios disponibles:"
 for bin_name in 7zz 7z unrar ffmpeg ffprobe git; do

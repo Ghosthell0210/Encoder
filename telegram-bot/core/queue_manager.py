@@ -82,20 +82,30 @@ from core.ui_helpers import (
     ProgressUpdater,
     build_job_cancel_keyboard,
     build_large_file_link_keyboard,
+    build_live_recording_keyboard,
     build_over2gb_choice_keyboard,
     human_bytes,
     human_duration,
     progress_bar,
     safe_caption,
 )
-from core.uploader import DirectLinkStore, download_from_url, upload_large_file
+from core.uploader import (
+    DirectLinkStore,
+    _validate_external_url,
+    download_from_url,
+    record_livestream,
+    upload_large_file,
+)
 from core.user_session import UserSessionManager
+from core.web_sniffer import sniff_web_media
 
 logger = logging.getLogger(__name__)
 
 ActionKind = Literal[
     "compress",
     "download_only",
+    "record_live_raw",
+    "record_live_compress",
     "mediainfo",
     "screenshots_grid",
     "screenshots_hd",
@@ -186,6 +196,11 @@ class CompressionJob:
     local_source_path: Path | None = None
     is_torrent: bool = False
     archive_password: str | None = None
+    custom_headers: dict[str, str] = field(default_factory=dict)
+    custom_cookies: dict[str, str] = field(default_factory=dict)
+    dedup_key: str = ""
+    try_dvr: bool = True
+    needs_web_sniff: bool = False
     precomputed_file: Path | None = None
     precomputed_dir: Path | None = None
     precomputed_input_size: int = 0
@@ -201,12 +216,15 @@ class CompressionJob:
     progress_pct: float = 0.0
     progress_detail: str = ""
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
     active_proc: asyncio.subprocess.Process | None = None
 
     @property
     def action_badge(self) -> str:
         mapping = {
             "download_only": "Leech Torrent" if self.is_torrent else "Descarga Directa",
+            "record_live_raw": "Directo DVR (Tal cual)",
+            "record_live_compress": "Directo DVR + Comprimir",
             "mediainfo": "MediaInfo",
             "screenshots_grid": "Cuadrícula 3×3",
             "screenshots_hd": "4 Capturas HD",
@@ -317,6 +335,41 @@ class QueueManager:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self._workers.clear()
+
+    async def check_and_heal_workers(self) -> list[str]:
+        """Detecta y reinicia workers FIFO o la tarea de mantenimiento si cayeron."""
+        if not self._running:
+            return []
+        events: list[str] = []
+
+        if len(self._workers) < 2:
+            while len(self._workers) < 2:
+                idx = len(self._workers)
+                self._workers.append(asyncio.create_task(self._worker_loop(idx + 1)))
+                events.append(f"Worker #{idx + 1} creado")
+        else:
+            for idx, task in enumerate(list(self._workers)):
+                if task.done():
+                    reason = "finalizó sin aviso"
+                    if not task.cancelled():
+                        exc = task.exception()
+                        if exc is not None:
+                            reason = f"{type(exc).__name__}: {exc}"
+                    self._workers[idx] = asyncio.create_task(self._worker_loop(idx + 1))
+                    events.append(f"Worker #{idx + 1} reiniciado ({reason[:100]})")
+
+        if self._maint_task is None or self._maint_task.done():
+            reason = "finalizó sin aviso"
+            if self._maint_task is not None and not self._maint_task.cancelled():
+                exc = self._maint_task.exception()
+                if exc is not None:
+                    reason = f"{type(exc).__name__}: {exc}"
+            self._maint_task = asyncio.create_task(self._maintenance_loop())
+            events.append(f"Mantenimiento reiniciado ({reason[:100]})")
+
+        if events:
+            logger.warning("Auto-reparación QueueManager: %s", " | ".join(events))
+        return events
 
     async def _maintenance_loop(self) -> None:
         """Limpieza periódica en segundo plano: cachés expirados (>1h) y GC ligero en reposo."""
@@ -458,9 +511,12 @@ class QueueManager:
         light_tool: bool = False,
         needs_merge: bool = False,
         single_part_stream: bool = False,
+        live_recording: bool = False,
     ) -> tuple[bool, str]:
         """Verifica espacio libre real del sistema y presupuesto de disco del contenedor."""
-        if single_part_stream:
+        if live_recording:
+            estimated_need = 1024 * 1024 * 1024
+        elif single_part_stream:
             part_margin = min(
                 max(incoming_bytes, 150 * 1024 * 1024), RAW_STREAM_PART_BYTES
             ) + (256 * 1024 * 1024)
@@ -482,6 +538,15 @@ class QueueManager:
             )
         return True, ""
 
+    def has_active_dedup_key(self, dedup_key: str) -> bool:
+        clean = (dedup_key or "").strip()
+        if not clean:
+            return False
+        return any(
+            j.dedup_key == clean and not j.cancel_event.is_set()
+            for j in self._all_jobs.values()
+        )
+
     async def enqueue(self, job: CompressionJob) -> int:
         self._pending.append(job)
         self._all_jobs[job.job_id] = job
@@ -490,6 +555,17 @@ class QueueManager:
 
     def get_queue_snapshot(self) -> tuple[list[CompressionJob], list[CompressionJob]]:
         return list(self._active.values()), list(self._pending)
+
+    async def request_stop_job(self, job_id: str, requester_id: int) -> tuple[bool, str]:
+        job = self._all_jobs.get(job_id)
+        if not job:
+            return False, "Esa grabación ya terminó o no existe."
+        if requester_id != job.user_id and requester_id != self.config.owner_id:
+            return False, "Solo el dueño de la grabación o el admin puede detenerla."
+        if job in self._pending:
+            return await self.cancel_job(job_id, requester_id)
+        job.stop_event.set()
+        return True, f"Finalizando grabación `{job_id}` y uniendo archivo..."
 
     async def cancel_job(self, job_id: str, requester_id: int) -> tuple[bool, str]:
         job = self._all_jobs.get(job_id)
@@ -735,6 +811,7 @@ class QueueManager:
                 light_tool,
                 needs_merge,
                 job.action_kind in {"split_raw_stream", "split_raw_stream_gofile"},
+                job.action_kind in {"record_live_raw", "record_live_compress"},
             )
             if not ok_disk:
                 outcome = "Sin espacio"
@@ -754,17 +831,151 @@ class QueueManager:
                 outcome = "Completado con avisos" if collector.has_issues else "Completado"
                 return
 
-            # 1. Descarga de origen (o reutilización desde caché/workspace local)
-            job.phase = "Descargando"
-            job.progress_pct = 0.0
-            input_path = await self._download_source(job, job_dir, updater, cancel_kb)
-            if job.local_source_path is None:
+            # 0d. Grabación de directo DVR / tiempo real
+            if job.action_kind in {"record_live_raw", "record_live_compress"}:
+                if not job.source_url:
+                    raise RuntimeError("No hay enlace de directo para grabar.")
+                job.phase = "Grabando Directo (DVR)"
+                job.progress_pct = 0.0
+                live_kb = build_live_recording_keyboard(job.job_id)
+                post_lbl = (
+                    "🎬 Comprimir al acabar"
+                    if job.action_kind == "record_live_compress"
+                    else "📤 Subir tal cual"
+                )
+                res_lbl = f"{job.download_max_height}p" if job.download_max_height else "Mejor calidad"
+                await updater.update(
+                    f"🔴 **Grabando Directo en Vivo**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Directo:** `{job.filename[:56]}`\n"
+                    f"├ **Modo:** `{'DVR desde inicio' if job.try_dvr else 'Tiempo real'}` · `{res_lbl}`\n"
+                    f"└ **Al terminar:** `{post_lbl}` · Conectando stream...",
+                    reply_markup=live_kb,
+                    force=True,
+                )
+
+                live_mode_note = "DVR desde el inicio" if job.try_dvr else "En tiempo real"
+
+                async def _live_stage(stage: str) -> None:
+                    nonlocal live_mode_note
+                    if stage == "live_realtime":
+                        live_mode_note = "Tiempo real (DVR completo no disponible)"
+                        await updater.update(
+                            f"🔴 **Grabando Directo en Tiempo Real**\n"
+                            f"`{DIVIDER}`\n"
+                            f"├ **Directo:** `{job.filename[:56]}`\n"
+                            f"└ El servidor no permite retroceder el DVR; grabando desde ahora...",
+                            reply_markup=live_kb,
+                            force=True,
+                        )
+                    elif stage == "finalizing":
+                        job.phase = "Uniendo grabación"
+                        await updater.update(
+                            f"🔄 **Finalizando y Uniendo Directo**\n"
+                            f"`{DIVIDER}`\n"
+                            f"└ Cerrando stream y empaquetando el archivo final...",
+                            reply_markup=cancel_kb,
+                            force=True,
+                        )
+                    elif stage == "disk_stop":
+                        job.phase = "Cierre por límite de disco"
+                        await updater.update(
+                            f"⚠️ **Disco Límite — Guardando Directo**\n"
+                            f"`{DIVIDER}`\n"
+                            f"└ Deteniendo grabación de forma segura para conservar todo lo grabado...",
+                            reply_markup=cancel_kb,
+                            force=True,
+                        )
+
+                async def _live_progress(cur_bytes: int, elapsed_sec: float) -> None:
+                    spd = cur_bytes / max(elapsed_sec, 1.0)
+                    free_now = self._effective_free_bytes()
+                    job.progress_detail = f"{human_bytes(cur_bytes)} · {human_duration(elapsed_sec)}"
+                    await updater.update(
+                        f"🔴 **Grabando Directo ({live_mode_note})**\n"
+                        f"`{DIVIDER}`\n"
+                        f"├ **Archivo:** `{job.filename[:52]}`\n"
+                        f"├ **Tiempo grabado:** `{human_duration(elapsed_sec)}` · **Peso:** `{human_bytes(cur_bytes)}`\n"
+                        f"├ **Tasa:** `{human_bytes(spd)}/s` · **Disco libre:** `{human_bytes(free_now)}`\n"
+                        f"└ **Al acabar:** `{post_lbl}` *(pulsa ⏹ para finalizar cuando quieras)*",
+                        reply_markup=live_kb,
+                    )
+
+                input_path = await record_livestream(
+                    url=job.source_url,
+                    dest_dir=job_dir / "live",
+                    cancel_event=job.cancel_event,
+                    stop_event=job.stop_event,
+                    get_free_bytes=self._effective_free_bytes,
+                    on_progress=_live_progress,
+                    on_stage=_live_stage,
+                    max_height=job.download_max_height,
+                    try_dvr=job.try_dvr,
+                    custom_headers=job.custom_headers or None,
+                    custom_cookies=job.custom_cookies or None,
+                    register_proc=_reg_proc,
+                )
                 monitor.add_watch_path(input_path.parent)
+                if job.cancel_event.is_set():
+                    raise JobCancelledError("Grabación cancelada.")
+                input_size = input_path.stat().st_size
 
-            if job.cancel_event.is_set():
-                raise JobCancelledError("Trabajo cancelado.")
+                if job.action_kind == "record_live_raw":
+                    job.phase = "Verificando grabación"
+                    try:
+                        media = await probe_media(input_path)
+                    except Exception:
+                        media = MediaInfo(
+                            path=input_path,
+                            file_size=input_size,
+                            duration=0.0,
+                            width=0,
+                            height=0,
+                            video_codec="",
+                            fps=0.0,
+                            bitrate_kbps=0,
+                        )
+                    elapsed_total = time.time() - (job.started_at or time.time())
+                    metrics = await monitor.stop()
+                    live_summary = (
+                        f"🔴 **Grabación de Directo Completada**\n"
+                        f"`{DIVIDER}`\n"
+                        f"├ **Archivo:** `{input_path.name[:72]}`\n"
+                        f"├ **Peso:** `{human_bytes(input_size)}`\n"
+                        f"├ **Video:** `{media.width}×{media.height}` · `{media.video_codec.upper() or 'MP4'}` · `{human_duration(media.duration)}`\n"
+                        f"├ **Consumo pico:** RAM `{human_bytes(metrics.peak_ram_bytes)}` · CPU `{metrics.peak_cpu_pct:.0f}%` · Disco `{human_bytes(metrics.peak_disk_bytes)}`\n"
+                        f"└ **Tiempo total:** `{human_duration(elapsed_total)}`"
+                    )
+                    await self._deliver_output(
+                        job=job,
+                        job_dir=job_dir,
+                        output_path=input_path,
+                        input_size=input_size,
+                        output_size=input_size,
+                        out_media=media,
+                        reduction_pct=0.0,
+                        elapsed_total=elapsed_total,
+                        updater=updater,
+                        cancel_kb=cancel_kb,
+                        metrics=metrics,
+                        custom_summary=live_summary,
+                        record_stats=False,
+                        reg_proc=_reg_proc,
+                    )
+                    outcome = "Completado con avisos" if collector.has_issues else "Completado"
+                    return
+            else:
+                # 1. Descarga de origen (o reutilización desde caché/workspace local)
+                job.phase = "Descargando"
+                job.progress_pct = 0.0
+                input_path = await self._download_source(job, job_dir, updater, cancel_kb)
+                if job.local_source_path is None:
+                    monitor.add_watch_path(input_path.parent)
 
-            input_size = input_path.stat().st_size
+                if job.cancel_event.is_set():
+                    raise JobCancelledError("Trabajo cancelado.")
+
+                input_size = input_path.stat().st_size
 
             # ── Guardar o Descomprimir en Workspace (/ls) ─────────────────────
             if job.action_kind == "save_to_workspace":
@@ -1408,6 +1619,20 @@ class QueueManager:
                 with contextlib.suppress(Exception):
                     await monitor.stop()
             stop_job_capture(job.job_id, log_token)
+            if (
+                outcome in {"Completado", "Completado con avisos"}
+                and job.dedup_key
+                and not job.options.sample_duration
+                and job.action_kind not in {"mediainfo", "screenshots_grid", "screenshots_hd"}
+            ):
+                with contextlib.suppress(Exception):
+                    await self.db.record_processed_item(
+                        item_key=job.dedup_key,
+                        title=job.filename,
+                        source_url=job.source_url or "",
+                        file_size=input_size,
+                        action_kind=job.action_kind,
+                    )
             if outcome != "Cancelado":
                 await self._send_auto_log_to_owner(job, collector, outcome, fatal_error)
             await asyncio.to_thread(shutil.rmtree, job_dir, True)
@@ -2410,8 +2635,39 @@ class QueueManager:
             elif job.action_kind == "extract_mp3" and not job.source_is_direct:
                 audio_only_fmt = "mp3"
 
-            return await download_from_url(
-                url=job.source_url,
+            dl_url = job.source_url
+            dl_headers = dict(job.custom_headers)
+            dl_cookies = dict(job.custom_cookies)
+
+            if job.needs_web_sniff:
+                job.phase = "Capturando stream web"
+                await updater.update(
+                    f"🌐 **Abriendo Página del Capítulo (Chromium)**\n"
+                    f"`{DIVIDER}`\n"
+                    f"├ **Objetivo:** `{job.filename[:56]}`\n"
+                    f"└ Interceptando stream fresco del reproductor...",
+                    reply_markup=cancel_kb,
+                    force=True,
+                )
+                sniff = await sniff_web_media(job.source_url, _validate_external_url)
+                if not sniff.streams:
+                    raise RuntimeError(
+                        f"No se detectó ningún video reproducible en `{job.filename[:48]}`."
+                    )
+                best_stream = sniff.streams[0]
+                chosen_url = best_stream.stream_url
+                if job.download_max_height and best_stream.variants:
+                    matched = [
+                        v for v in best_stream.variants if v.height <= job.download_max_height
+                    ]
+                    chosen_var = matched[0] if matched else best_stream.variants[0]
+                    chosen_url = chosen_var.url
+                dl_url = chosen_url
+                dl_headers = dict(best_stream.headers or sniff.page_headers)
+                dl_cookies = dict(best_stream.cookies or sniff.cookies)
+
+            downloaded_path = await download_from_url(
+                url=dl_url,
                 dest_dir=dest_dir,
                 max_allowed_bytes=max_allow_single,
                 cancel_event=job.cancel_event,
@@ -2426,7 +2682,25 @@ class QueueManager:
                 sub_langs=job.sub_langs,
                 audio_only_format=audio_only_fmt,
                 pre_resolved_host=job.resolved_host,
+                custom_headers=dl_headers or None,
+                custom_cookies=dl_cookies or None,
             )
+            # Renombrar si el manifiesto HLS dejó un nombre genérico (ej. master [master].mp4)
+            if (
+                (job.needs_web_sniff or dl_headers)
+                and job.filename
+                and downloaded_path.stem.lower().startswith(("master", "index", "playlist", "chunklist"))
+            ):
+                clean_stem = "".join(
+                    c if c.isalnum() or c in " -_.()[]" else "_" for c in Path(job.filename).stem
+                ).strip(" .")[:84]
+                if clean_stem:
+                    renamed = downloaded_path.with_name(f"{clean_stem}{downloaded_path.suffix}")
+                    if not renamed.exists():
+                        with contextlib.suppress(OSError):
+                            downloaded_path.rename(renamed)
+                            downloaded_path = renamed
+            return downloaded_path
 
         assert job.source_message is not None
         dest_dir.mkdir(parents=True, exist_ok=True)

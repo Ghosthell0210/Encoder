@@ -21,6 +21,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import sys
 import time
@@ -104,6 +105,15 @@ class UrlProbeInfo:
     resolved_host: ResolvedHostDownload | None = None
     content_type: str = ""
     is_non_video: bool = False
+    is_live: bool = False
+    live_status: str = ""
+    extractor_key: str = ""
+    media_id: str = ""
+    dvr_supported: bool = False
+    custom_headers: dict[str, str] = field(default_factory=dict)
+    custom_cookies: dict[str, str] = field(default_factory=dict)
+    variant_urls: dict[int, str] = field(default_factory=dict)
+    sniffer_used: bool = False
 
 
 @dataclass(slots=True)
@@ -154,9 +164,31 @@ class DirectLinkStore:
             self._cleanup_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._cleanup_task
+            self._cleanup_task = None
         if self._runner:
             await self._runner.cleanup()
             self._runner = None
+
+    def is_healthy(self) -> bool:
+        if not self.enabled:
+            return True
+        if self._runner is None:
+            return False
+        if self._cleanup_task is None or self._cleanup_task.done():
+            return False
+        return True
+
+    async def heal(self) -> str | None:
+        if not self.enabled or self.is_healthy():
+            return None
+        reason = "servidor HTTP detenido"
+        if self._cleanup_task is not None and self._cleanup_task.done() and not self._cleanup_task.cancelled():
+            exc = self._cleanup_task.exception()
+            if exc is not None:
+                reason = f"{type(exc).__name__}: {exc}"
+        await self.stop()
+        await self.start()
+        return f"Servidor de enlaces directos reiniciado ({reason[:120]})"
 
     def register_file(self, source_path: Path) -> UploadLinkResult:
         if not self.enabled:
@@ -646,6 +678,10 @@ async def probe_url_info(url: str, gofile_token: str = "") -> UrlProbeInfo:
     safe_stem = "".join(c if c.isalnum() or c in " -_." else "_" for c in title).strip(" .")
     dur_raw = data.get("duration")
     duration = float(dur_raw) if isinstance(dur_raw, (int, float)) and dur_raw > 0 else None
+    live_status = str(data.get("live_status") or "").strip().lower()
+    is_live = bool(data.get("is_live")) or live_status == "is_live"
+    extractor_key = str(data.get("extractor_key") or data.get("extractor") or "").strip()
+    media_id = str(data.get("id") or "").strip()
 
     raw_formats = data.get("formats") or []
     default_doc_lang = str(data.get("language") or "").strip().lower()
@@ -809,6 +845,15 @@ async def probe_url_info(url: str, gofile_token: str = "") -> UrlProbeInfo:
         fmt_dbg or "sin formatos",
     )
 
+    dvr_supported = is_live and (
+        extractor_key.lower().split(":", 1)[0] in {"youtube", "twitch", "kick"}
+        or any(
+            "m3u8" in str(f.get("protocol") or "").lower()
+            for f in raw_formats
+            if isinstance(f, dict)
+        )
+    )
+
     return UrlProbeInfo(
         url=safe_url,
         title=title,
@@ -820,6 +865,11 @@ async def probe_url_info(url: str, gofile_token: str = "") -> UrlProbeInfo:
         audio_languages=audio_languages,
         has_subtitles=has_subtitles,
         subtitle_langs=subtitle_langs,
+        is_live=is_live,
+        live_status=live_status,
+        extractor_key=extractor_key,
+        media_id=media_id,
+        dvr_supported=dvr_supported,
     )
 
 
@@ -1323,6 +1373,25 @@ async def _file_has_video_stream(file_path: Path) -> bool | None:
     return False
 
 
+def _ytdlp_header_args(
+    custom_headers: dict[str, str] | None,
+    custom_cookies: dict[str, str] | None,
+) -> list[str]:
+    args: list[str] = []
+    hdrs = dict(custom_headers or {})
+    ua = hdrs.pop("User-Agent", "") or hdrs.pop("user-agent", "")
+    if ua:
+        args.extend(["--user-agent", ua])
+    for k, v in hdrs.items():
+        if k and v:
+            args.extend(["--add-header", f"{k}:{v}"])
+    if custom_cookies:
+        cookie_str = "; ".join(f"{k}={v}" for k, v in custom_cookies.items() if k)
+        if cookie_str:
+            args.extend(["--add-header", f"Cookie:{cookie_str}"])
+    return args
+
+
 async def _exec_ytdlp_download(
     base_cmd: list[str],
     url: str,
@@ -1334,6 +1403,8 @@ async def _exec_ytdlp_download(
     impersonate_chrome: bool = False,
     on_stage: TransferStageCb | None = None,
     extra_args: list[str] | None = None,
+    custom_headers: dict[str, str] | None = None,
+    custom_cookies: dict[str, str] | None = None,
 ) -> tuple[int, list[str], bool]:
     out_tmpl = str(dest_root / "%(title).70B [%(id).20B].%(ext)s")
     cmd = [
@@ -1354,6 +1425,7 @@ async def _exec_ytdlp_download(
         "--format",
         fmt_expr,
     ]
+    cmd.extend(_ytdlp_header_args(custom_headers, custom_cookies))
     if extra_args:
         cmd.extend(extra_args)
     if impersonate_chrome:
@@ -1520,6 +1592,8 @@ async def _download_with_ytdlp(
     embed_subs: bool = False,
     sub_langs: str | None = None,
     audio_only_format: Literal["opus", "mp3"] | None = None,
+    custom_headers: dict[str, str] | None = None,
+    custom_cookies: dict[str, str] | None = None,
 ) -> Path:
     base_cmd = await asyncio.to_thread(ensure_ytdlp, Path("bin"))
     if base_cmd is None:
@@ -1550,6 +1624,8 @@ async def _download_with_ytdlp(
         impersonate_chrome=False,
         on_stage=on_stage,
         extra_args=extra_args or None,
+        custom_headers=custom_headers,
+        custom_cookies=custom_cookies,
     )
     joined_tail = " ".join(output_tail[-6:])
     if rc != 0 and _looks_like_cloudflare_block(joined_tail):
@@ -1567,6 +1643,8 @@ async def _download_with_ytdlp(
                 impersonate_chrome=True,
                 on_stage=on_stage,
                 extra_args=extra_args or None,
+                custom_headers=custom_headers,
+                custom_cookies=custom_cookies,
             )
             saw_max_filesize = saw_max_filesize or saw_retry_limit
             joined_tail = " ".join(output_tail[-6:])
@@ -1685,6 +1763,8 @@ async def download_from_url(
     sub_langs: str | None = None,
     audio_only_format: Literal["opus", "mp3"] | None = None,
     pre_resolved_host: ResolvedHostDownload | None = None,
+    custom_headers: dict[str, str] | None = None,
+    custom_cookies: dict[str, str] | None = None,
 ) -> Path:
     """Descarga un archivo/video desde servidor nativo, HTTP directo o yt-dlp."""
     safe_url = await _validate_external_url(url)
@@ -1741,6 +1821,8 @@ async def download_from_url(
             max_allowed_bytes=max_allowed_bytes,
             cancel_event=cancel_event,
             on_progress=on_progress,
+            headers=custom_headers,
+            cookies=custom_cookies,
         )
 
     ytdlp_limit = max_ytdlp_bytes if max_ytdlp_bytes is not None else max_allowed_bytes
@@ -1757,7 +1839,353 @@ async def download_from_url(
         embed_subs=embed_subs,
         sub_langs=sub_langs,
         audio_only_format=audio_only_format,
+        custom_headers=custom_headers,
+        custom_cookies=custom_cookies,
     )
+
+
+def _dir_active_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    for item in path.iterdir():
+        if item.is_file():
+            with contextlib.suppress(OSError):
+                total += item.stat().st_size
+    return total
+
+
+async def _remux_live_partial_to_mp4(src_path: Path, out_path: Path) -> Path | None:
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src_path),
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        str(out_path),
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=120.0)
+        if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+            return out_path
+    except Exception:
+        with contextlib.suppress(OSError):
+            out_path.unlink(missing_ok=True)
+    return None
+
+
+async def _exec_live_once(
+    base_cmd: list[str],
+    url: str,
+    dest_root: Path,
+    fmt_expr: str,
+    use_dvr: bool,
+    cancel_event: asyncio.Event,
+    stop_event: asyncio.Event,
+    get_free_bytes: Callable[[], int] | None,
+    on_progress: Callable[[int, float], Awaitable[None]] | None,
+    on_stage: TransferStageCb | None,
+    custom_headers: dict[str, str] | None = None,
+    custom_cookies: dict[str, str] | None = None,
+    register_proc: Callable[[asyncio.subprocess.Process | None], None] | None = None,
+) -> tuple[int, list[str], bool]:
+    out_tmpl = str(dest_root / "%(title).70B [%(id).20B].%(ext)s")
+    cmd = [
+        *base_cmd,
+        "--no-playlist",
+        "--newline",
+        "--no-color",
+        "--no-warnings",
+        "--restrict-filenames",
+        "--retries",
+        "8",
+        "--fragment-retries",
+        "8",
+        "--hls-use-mpegts",
+        "--remux-video",
+        "mp4",
+        "--format",
+        fmt_expr,
+    ]
+    if use_dvr:
+        cmd.append("--live-from-start")
+    cmd.extend(_ytdlp_header_args(custom_headers, custom_cookies))
+    cmd.extend(["-o", out_tmpl, "--", url])
+
+    popen_kwargs: dict[str, Any] = {}
+    if sys.platform != "win32":
+        popen_kwargs["start_new_session"] = True
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
+        **popen_kwargs,
+    )
+    if register_proc is not None:
+        register_proc(proc)
+
+    output_tail: list[str] = []
+    start_t = time.monotonic()
+    last_cb = 0.0
+    stop_sent = False
+
+    async def _drain_stdout() -> None:
+        assert proc.stdout is not None
+        while True:
+            raw_line = await proc.stdout.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            output_tail.append(line)
+            if len(output_tail) > 25:
+                output_tail.pop(0)
+            if on_stage is not None and line.startswith(("[Merger]", "[VideoRemuxer]", "[Fixup")):
+                with contextlib.suppress(Exception):
+                    await on_stage("finalizing")
+
+    drain_task = asyncio.create_task(_drain_stdout())
+    try:
+        while proc.returncode is None:
+            if cancel_event.is_set():
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                raise JobCancelledError("Grabación cancelada por el usuario.")
+
+            low_disk = get_free_bytes is not None and get_free_bytes() < (300 * 1024 * 1024)
+            if (stop_event.is_set() or low_disk) and not stop_sent:
+                stop_sent = True
+                if on_stage is not None:
+                    with contextlib.suppress(Exception):
+                        await on_stage("disk_stop" if low_disk else "finalizing")
+                try:
+                    if sys.platform != "win32":
+                        os.killpg(proc.pid, signal.SIGINT)
+                    else:
+                        proc.send_signal(signal.SIGINT)
+                except Exception:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=25.0)
+                    break
+                except asyncio.TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.terminate()
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(proc.wait(), timeout=8.0)
+                    break
+
+            now = time.monotonic()
+            if on_progress is not None and (now - last_cb) >= 1.5:
+                last_cb = now
+                cur_b = _dir_active_bytes(dest_root)
+                with contextlib.suppress(Exception):
+                    await on_progress(cur_b, now - start_t)
+
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(drain_task, timeout=3.0)
+        return proc.returncode or 0, output_tail, stop_sent
+    finally:
+        if not drain_task.done():
+            drain_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await drain_task
+        if register_proc is not None:
+            register_proc(None)
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await proc.wait()
+
+
+async def record_livestream(
+    url: str,
+    dest_dir: Path,
+    cancel_event: asyncio.Event,
+    stop_event: asyncio.Event,
+    get_free_bytes: Callable[[], int] | None = None,
+    on_progress: Callable[[int, float], Awaitable[None]] | None = None,
+    on_stage: TransferStageCb | None = None,
+    max_height: int | None = None,
+    try_dvr: bool = True,
+    custom_headers: dict[str, str] | None = None,
+    custom_cookies: dict[str, str] | None = None,
+    register_proc: Callable[[asyncio.subprocess.Process | None], None] | None = None,
+) -> Path:
+    """Graba un directo (con DVR --live-from-start + fallback en tiempo real) y une en MP4/MKV."""
+    safe_url = await _validate_external_url(url)
+    base_cmd = await asyncio.to_thread(ensure_ytdlp, Path("bin"))
+    if base_cmd is None:
+        raise RuntimeError("yt-dlp no está disponible para grabar directos.")
+
+    dest_root = dest_dir.resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    fmt_expr = _build_ytdlp_format_expr(max_height, None, None)
+
+    rc, output_tail, stop_sent = await _exec_live_once(
+        base_cmd=base_cmd,
+        url=safe_url,
+        dest_root=dest_root,
+        fmt_expr=fmt_expr,
+        use_dvr=try_dvr,
+        cancel_event=cancel_event,
+        stop_event=stop_event,
+        get_free_bytes=get_free_bytes,
+        on_progress=on_progress,
+        on_stage=on_stage,
+        custom_headers=custom_headers,
+        custom_cookies=custom_cookies,
+        register_proc=register_proc,
+    )
+
+    if try_dvr and rc != 0 and not stop_sent and not cancel_event.is_set():
+        has_valid_already = any(
+            p.is_file() and p.stat().st_size > 64 * 1024 and p.suffix.lower() in _YTDLP_VIDEO_EXTS
+            for p in dest_root.iterdir()
+        )
+        if not has_valid_already:
+            logger.info("DVR --live-from-start no disponible; grabando en tiempo real: %s", safe_url[:80])
+            _cleanup_dir_files(dest_root)
+            if on_stage is not None:
+                with contextlib.suppress(Exception):
+                    await on_stage("live_realtime")
+            rc, output_tail, stop_sent = await _exec_live_once(
+                base_cmd=base_cmd,
+                url=safe_url,
+                dest_root=dest_root,
+                fmt_expr=fmt_expr,
+                use_dvr=False,
+                cancel_event=cancel_event,
+                stop_event=stop_event,
+                get_free_bytes=get_free_bytes,
+                on_progress=on_progress,
+                on_stage=on_stage,
+                custom_headers=custom_headers,
+                custom_cookies=custom_cookies,
+                register_proc=register_proc,
+            )
+
+    if cancel_event.is_set():
+        _cleanup_dir_files(dest_root)
+        raise JobCancelledError("Grabación cancelada por el usuario.")
+
+    all_files = [p for p in dest_root.iterdir() if p.is_file() and p.stat().st_size > 0]
+    completed = sorted(
+        (
+            p
+            for p in all_files
+            if p.suffix.lower() in _YTDLP_VIDEO_EXTS and ".part" not in p.name and not p.name.endswith(".ytdl")
+        ),
+        key=lambda p: p.stat().st_size,
+        reverse=True,
+    )
+    for cand in completed:
+        has_v = await _file_has_video_stream(cand)
+        if has_v is not False:
+            _cleanup_dir_files(dest_root, keep=cand)
+            return cand.resolve()
+
+    # Si se detuvo manualmente y quedó un archivo .part/.ts/.mp4.part con stream válido, remuxear limpio
+    partial_cands = sorted(
+        (p for p in all_files if not p.name.endswith((".ytdl", ".description"))),
+        key=lambda p: p.stat().st_size,
+        reverse=True,
+    )
+    for cand in partial_cands:
+        if await _file_has_video_stream(cand) is True:
+            clean_name = re.sub(r"\.part(?:-Frag\d+)?$", "", cand.stem) + "_grabacion.mp4"
+            remuxed = await _remux_live_partial_to_mp4(cand, dest_root / clean_name)
+            if remuxed is not None:
+                _cleanup_dir_files(dest_root, keep=remuxed)
+                return remuxed.resolve()
+            _cleanup_dir_files(dest_root, keep=cand)
+            return cand.resolve()
+
+    _cleanup_dir_files(dest_root)
+    err_msg = " ".join(output_tail[-4:])[:320] or f"código {rc}"
+    raise RuntimeError(f"La grabación del directo finalizó sin video válido ({err_msg}).")
+
+
+async def probe_channel_live_status(channel_url: str) -> dict[str, Any]:
+    """Comprueba si un canal seguido está emitiendo en directo en este instante."""
+    safe_url = await _validate_external_url(channel_url)
+    base_cmd = await asyncio.to_thread(ensure_ytdlp, Path("bin"))
+    if base_cmd is None:
+        return {"is_live": False}
+
+    candidates = [safe_url]
+    parsed = urlparse(safe_url)
+    if "youtube.com" in parsed.netloc.lower() and not parsed.path.rstrip("/").endswith("/live"):
+        if any(seg in parsed.path for seg in ("/@", "/channel/", "/c/", "/user/")):
+            candidates.insert(0, safe_url.rstrip("/") + "/live")
+
+    for cand_url in candidates:
+        cmd = [
+            *base_cmd,
+            "--dump-single-json",
+            "--no-color",
+            "--skip-download",
+            "--playlist-items",
+            "1",
+            "--",
+            cand_url,
+        ]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=22.0)
+        except Exception:
+            continue
+        if proc.returncode != 0:
+            continue
+        try:
+            data = json.loads(stdout.decode("utf-8", errors="replace").strip())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data.get("entries"), list) and data["entries"]:
+            first = data["entries"][0]
+            if isinstance(first, dict):
+                data = first
+        live_status = str(data.get("live_status") or "").lower()
+        is_live = bool(data.get("is_live")) or live_status == "is_live"
+        channel_name = str(
+            data.get("channel") or data.get("uploader") or data.get("uploader_id") or ""
+        ).strip()
+        if is_live:
+            live_url = str(data.get("webpage_url") or data.get("original_url") or cand_url).strip()
+            return {
+                "is_live": True,
+                "live_id": str(data.get("id") or live_url),
+                "title": str(data.get("title") or "Directo en vivo").strip(),
+                "channel_name": channel_name or "Canal en vivo",
+                "live_url": live_url,
+                "extractor_key": str(data.get("extractor_key") or data.get("extractor") or "").strip(),
+            }
+        if channel_name:
+            return {"is_live": False, "channel_name": channel_name}
+    return {"is_live": False}
+
 
 
 class _AsyncFileStreamer:

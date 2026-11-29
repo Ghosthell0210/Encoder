@@ -18,8 +18,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --upgrade pip && pip install -r requirements.txt
+RUN pip install --upgrade pip && pip install -r requirements.txt \
+    && (python -m playwright install chromium --with-deps || python -m playwright install chromium || true)
 
 COPY . .
 
-CMD ["python", "bot.py"]
+CMD ["python", "supervisor.py"]

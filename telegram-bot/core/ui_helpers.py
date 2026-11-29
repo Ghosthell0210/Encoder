@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+from typing import Literal
 
 from hydrogram.errors import FloodWait, MessageNotModified
 from hydrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from core.archive_tools import WorkspaceEntry
+from core.database import WatchedChannelRecord
 from core.ffmpeg_engine import PRESETS, CompressionOptions
 from core.media_probe import MediaInfo
 from core.uploader import UrlFormatOption, UrlProbeInfo
@@ -112,6 +114,9 @@ def build_start_keyboard(
         ],
         [
             InlineKeyboardButton("📂 Archivos (/ls)", callback_data="home:ls"),
+            InlineKeyboardButton("📡 Canales", callback_data="home:canales"),
+        ],
+        [
             InlineKeyboardButton("📖 Comandos", callback_data="home:help"),
         ],
     ]
@@ -948,8 +953,20 @@ def build_admin_keyboard(
                 InlineKeyboardButton("⬆️ Actualizar Bot", callback_data="adm:update"),
             ],
             [
+                InlineKeyboardButton("🧪 Auditar Módulos", callback_data="adm:audit"),
                 InlineKeyboardButton("🔄 Refrescar Panel", callback_data="adm:refresh"),
             ],
+        ]
+    )
+
+
+def build_audit_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🔄 Re-auditar Ahora", callback_data="audit:refresh"),
+                InlineKeyboardButton("🛡 Panel Admin", callback_data="home:admin"),
+            ]
         ]
     )
 
@@ -1161,6 +1178,194 @@ def build_archive_action_keyboard(tok: str) -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton("📁 Solo Guardar en /ls", callback_data=f"arc:save:{tok}"),
                 InlineKeyboardButton("✖ Descartar", callback_data=f"arc:discard:{tok}"),
+            ],
+        ]
+    )
+
+
+def build_live_recording_keyboard(job_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("⏹ Detener y Finalizar", callback_data=f"job:stop:{job_id}"),
+                InlineKeyboardButton("🛑 Cancelar", callback_data=f"job:cancel:{job_id}"),
+            ]
+        ]
+    )
+
+
+def build_live_url_keyboard(
+    tok: str,
+    formats: list[UrlFormatOption],
+    selected_height: int | None,
+    post_action: Literal["raw", "compress"],
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    q_btns: list[InlineKeyboardButton] = [
+        InlineKeyboardButton(
+            f"{'✓ ' if selected_height is None else ''}✨ Mejor",
+            callback_data=f"liveurl:{tok}:res:auto",
+        )
+    ]
+    for opt in formats[:5]:
+        mark = "✓ " if selected_height == opt.height else ""
+        q_btns.append(
+            InlineKeyboardButton(
+                f"{mark}{opt.label}",
+                callback_data=f"liveurl:{tok}:res:{opt.height}",
+            )
+        )
+    for i in range(0, len(q_btns), 3):
+        rows.append(q_btns[i : i + 3])
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                f"{'✓ ' if post_action == 'raw' else ''}📤 Subir Tal Cual",
+                callback_data=f"liveurl:{tok}:act:raw",
+            ),
+            InlineKeyboardButton(
+                f"{'✓ ' if post_action == 'compress' else ''}🎬 Comprimir al Acabar",
+                callback_data=f"liveurl:{tok}:act:compress",
+            ),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton("🔴 Iniciar Grabación DVR", callback_data=f"liveurl:{tok}:start"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton("📡 Seguir este Canal", callback_data=f"liveurl:{tok}:follow"),
+            InlineKeyboardButton("✖ Cancelar", callback_data=f"liveurl:{tok}:cancel"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def build_web_capture_keyboard(
+    tok: str,
+    url_info: UrlProbeInfo | None,
+    selected_height: int | None,
+    mode_compress: bool,
+    chapters_count: int,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    q_btns: list[InlineKeyboardButton] = [
+        InlineKeyboardButton(
+            f"{'✓ ' if selected_height is None else ''}✨ Mejor auto",
+            callback_data=f"webcap:{tok}:res:auto",
+        )
+    ]
+    if url_info and url_info.formats:
+        for opt in url_info.formats[:5]:
+            mark = "✓ " if selected_height == opt.height else ""
+            q_btns.append(
+                InlineKeyboardButton(
+                    f"{mark}{opt.label}",
+                    callback_data=f"webcap:{tok}:res:{opt.height}",
+                )
+            )
+    for i in range(0, len(q_btns), 3):
+        rows.append(q_btns[i : i + 3])
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                f"{'✓ ' if not mode_compress else ''}⬇️ Solo Descargar",
+                callback_data=f"webcap:{tok}:mode:leech",
+            ),
+            InlineKeyboardButton(
+                f"{'✓ ' if mode_compress else ''}🎬 Comprimir",
+                callback_data=f"webcap:{tok}:mode:compress",
+            ),
+        ]
+    )
+
+    if chapters_count > 1:
+        rows.append(
+            [
+                InlineKeyboardButton("🎬 Solo este capítulo", callback_data=f"webcap:{tok}:one"),
+                InlineKeyboardButton("🔢 Elegir rango (ej. 2-6)", callback_data=f"webcap:{tok}:range"),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"📚 Descargar todos ({chapters_count} caps)",
+                    callback_data=f"webcap:{tok}:all",
+                )
+            ]
+        )
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton("🚀 Iniciar Captura", callback_data=f"webcap:{tok}:one"),
+            ]
+        )
+
+    rows.append([InlineKeyboardButton("✖ Cancelar", callback_data=f"webcap:{tok}:cancel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def build_dedup_prompt_keyboard(tok: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("🔁 Repetir igual", callback_data=f"dedup:go:{tok}"),
+                InlineKeyboardButton("✖ Cancelar", callback_data=f"dedup:cancel:{tok}"),
+            ]
+        ]
+    )
+
+
+def build_channels_list_keyboard(channels: list[WatchedChannelRecord]) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for ch in channels[:12]:
+        icon = "🟢" if ch.enabled else "⏸"
+        mode_tag = "Comprimir" if ch.post_action == "compress" else "Tal cual"
+        label = (ch.channel_name or ch.channel_url)[:26]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"{icon} {label} · {mode_tag}",
+                    callback_data=f"ch:open:{ch.id}",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton("➕ Añadir Canal", callback_data="ch:add"),
+            InlineKeyboardButton("🔄 Comprobar Ahora", callback_data="ch:checkall"),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton("🧹 Limpiar Anti-Duplicados", callback_data="ch:clearhist"),
+            InlineKeyboardButton("⬅ Menú", callback_data="home:main"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def build_channel_detail_keyboard(ch: WatchedChannelRecord) -> InlineKeyboardMarkup:
+    mode_lbl = "🎬 Al acabar: Comprimir" if ch.post_action == "compress" else "📤 Al acabar: Tal cual"
+    res_lbl = f"📐 Calidad: {ch.max_height}p" if ch.max_height else "📐 Calidad: Máxima"
+    toggle_lbl = "⏸ Pausar seguimiento" if ch.enabled else "▶️ Reanudar seguimiento"
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(mode_lbl, callback_data=f"ch:mode:{ch.id}"),
+                InlineKeyboardButton(res_lbl, callback_data=f"ch:res:{ch.id}"),
+            ],
+            [
+                InlineKeyboardButton(toggle_lbl, callback_data=f"ch:toggle:{ch.id}"),
+                InlineKeyboardButton("🔍 Comprobar Ahora", callback_data=f"ch:check:{ch.id}"),
+            ],
+            [
+                InlineKeyboardButton("🗑 Dejar de Seguir", callback_data=f"ch:del:{ch.id}"),
+                InlineKeyboardButton("⬅ Volver a Canales", callback_data="ch:back"),
             ],
         ]
     )
